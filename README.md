@@ -11,7 +11,7 @@ Emulation uses the open-source [mGBA](https://github.com/mgba-emu/mgba) core, fe
 
 ## Using it
 
-1. Install the APK from the latest build (Actions tab → newest run → DuoScreen-apk).
+1. On your handheld, open the Releases page of this repository and tap `DuoScreen.apk` under the latest build.
 2. Open DuoScreen and pick your own `.gba` file. It's copied into the app's private storage.
 3. In-game saves go to the app's storage automatically.
 
