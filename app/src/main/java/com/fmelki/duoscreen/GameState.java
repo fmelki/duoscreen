@@ -1,6 +1,9 @@
 package com.fmelki.duoscreen;
 
 import java.util.ArrayList;
+import java.util.BitSet;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -36,6 +39,33 @@ final class GameState {
     static final int R_AGL = 0x40;
     static final int R_DJINN_OWNED = 0xF8; // 4 x u32 bitfields
     static final int R_DJINN_SET = 0x108;  // 4 x u32 bitfields
+    static final int R_PSYNERGY = 0x58;    // 32 x u32: ability ID in the low bits (0x8000 = from the class)
+    static final int PSY_SLOTS = 32;
+
+    /** Field menu list the game builds when you pick a character's Psynergy (u16 IDs, 0-terminated). */
+    static final int MENU_PSY_LIST = 0x03002944;
+    /** Where ability names start among the ROM's strings (ability n's name is string base + n). */
+    static final int ABILITY_NAME_BASE = 679;
+
+    /** Ability IDs the game lets you use outside battle (found by probing its own field menu). */
+    static final BitSet FIELD_PSYNERGY = new BitSet();
+    static {
+        int[] ids = {12, 18, 19, 20, 24, 33, 78, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99,
+            101, 131, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150,
+            151, 152, 153, 154, 155, 156, 157, 185, 250, 251, 252, 253, 254, 255, 256, 258, 259, 260, 261, 262,
+            263, 264, 265, 266, 270, 731, 734};
+        for (int id : ids) {
+            FIELD_PSYNERGY.set(id);
+        }
+    }
+
+    /** Ability names read from the ROM, filled in on the emulation thread. */
+    static final Map<Integer, String> PSY_NAMES = new ConcurrentHashMap<>();
+
+    static String psynergyName(int id) {
+        String name = PSY_NAMES.get(id);
+        return name != null ? name : "Psynergy " + id;
+    }
 
     static final String[] ELEMENTS = {"earth", "water", "fire", "wind"};
 
@@ -46,6 +76,7 @@ final class GameState {
         int level, hp, maxHp, pp, maxPp, atk, def, agl;
         final int[] djinnSet = new int[4];
         final int[] djinnStandby = new int[4];
+        int[] fieldPsynergy = new int[0]; // field-usable ability IDs, in the order the game lists them
         int weakElement = -1;
         int turn;        // 1-based place in this round, 0 = not acting
         boolean acted;
@@ -248,6 +279,17 @@ final class GameState {
             int set = u32(b, o + R_DJINN_SET + 4 * e);
             f.djinnSet[e] = Integer.bitCount(set & owned);
             f.djinnStandby[e] = Integer.bitCount(owned & ~set);
+        }
+        if (!enemy) {
+            int[] tmp = new int[PSY_SLOTS];
+            int count = 0;
+            for (int k = 0; k < PSY_SLOTS; k++) {
+                int id = u32(b, o + R_PSYNERGY + 4 * k) & 0x3FF;
+                if (id != 0 && FIELD_PSYNERGY.get(id)) {
+                    tmp[count++] = id;
+                }
+            }
+            f.fieldPsynergy = java.util.Arrays.copyOf(tmp, count);
         }
         if (enemy) {
             int[] res = new int[4];

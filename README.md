@@ -4,6 +4,7 @@ A two-screen Game Boy Advance player for dual-screen Android handhelds such as t
 The game runs on the top screen; the bottom screen shows a live companion panel:
 
 - **Field:** party HP, PP, level and Djinn, plus touch buttons for the Psynergy, Djinn, Items and Status menus, L/R shortcuts, fast forward and quick save/load.
+- **Psynergy:** the Psynergy button lists every party member's field Psynergy (names read from your ROM); tap one to use it.
 - **Battle:** every fighter's agility and place in the turn order (predicted from agility while you pick commands, locked in once the round starts), enemy HP and elemental weakness. Enemy info can be switched off.
 - **Screens:** swap the game and panel between the top and bottom screens, or turn the panel off to use another app on the bottom screen while you play (L3 toggles the panel, R3 swaps, Back also brings the panel back).
 - **Golden Sun 1 clear-data transfer:** runs your Golden Sun 1 on the other screen, joined to The Lost Age by a virtual link cable, so you can use the games' own cable transfer instead of typing a password.

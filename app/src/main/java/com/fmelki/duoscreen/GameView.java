@@ -25,6 +25,12 @@ final class GameView extends SurfaceView implements SurfaceHolder.Callback {
 
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
+        // Tell Android this is ~60 fps content so the display picks a matching rhythm.
+        try {
+            holder.getSurface().setFrameRate(59.7275f, android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
+        } catch (RuntimeException ignored) {
+            // Only a hint.
+        }
         synchronized (lock) {
             ready = true;
         }

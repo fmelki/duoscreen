@@ -4,9 +4,69 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include "duo_core.h"
+#include "gs_text.h"
 
 static DuoCore* g_duo = NULL;
+
+// Text decoder over a read-only mapping of the user's ROM (for Psynergy names).
+static GsText* g_text = NULL;
+static void* g_textMap = NULL;
+static size_t g_textSize = 0;
+
+static void closeText(void) {
+	if (g_text) {
+		gs_text_close(g_text);
+		g_text = NULL;
+	}
+	if (g_textMap) {
+		munmap(g_textMap, g_textSize);
+		g_textMap = NULL;
+	}
+}
+
+JNIEXPORT jboolean JNICALL Java_com_fmelki_duoscreen_Emulator_nativeTextOpen(JNIEnv* env, jclass cls, jstring rom) {
+	(void) cls;
+	closeText();
+	const char* path = (*env)->GetStringUTFChars(env, rom, NULL);
+	int fd = open(path, O_RDONLY);
+	(*env)->ReleaseStringUTFChars(env, rom, path);
+	if (fd < 0) {
+		return JNI_FALSE;
+	}
+	struct stat st;
+	if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+		close(fd);
+		return JNI_FALSE;
+	}
+	void* map = mmap(NULL, (size_t) st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+	close(fd);
+	if (map == MAP_FAILED) {
+		return JNI_FALSE;
+	}
+	g_textMap = map;
+	g_textSize = (size_t) st.st_size;
+	g_text = gs_text_open((const uint8_t*) map, g_textSize);
+	if (!g_text) {
+		closeText();
+		return JNI_FALSE;
+	}
+	return JNI_TRUE;
+}
+
+JNIEXPORT jstring JNICALL Java_com_fmelki_duoscreen_Emulator_nativeTextGet(JNIEnv* env, jclass cls, jint index) {
+	(void) cls;
+	char buf[128];
+	if (!g_text || gs_text_get(g_text, index, buf, sizeof(buf)) <= 0) {
+		return NULL;
+	}
+	return (*env)->NewStringUTF(env, buf);
+}
 
 #define FN(name) Java_com_fmelki_duoscreen_Emulator_##name
 
@@ -68,6 +128,13 @@ JNIEXPORT void JNICALL FN(nativeSetOutputRate)(JNIEnv* env, jclass cls, jint rat
 	(void) env; (void) cls;
 	if (g_duo && rate > 0) {
 		duo_set_output_rate(g_duo, (unsigned) rate);
+	}
+}
+
+JNIEXPORT void JNICALL FN(nativeSetRateAdjust)(JNIEnv* env, jclass cls, jdouble factor) {
+	(void) env; (void) cls;
+	if (g_duo) {
+		duo_set_rate_adjust(g_duo, factor);
 	}
 }
 

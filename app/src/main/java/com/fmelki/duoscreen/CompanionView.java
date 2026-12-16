@@ -45,6 +45,7 @@ final class CompanionView extends View {
     static final int A_IMPORT_SAVE = 31;
     static final int A_EXPORT_SAVE = 32;
     static final int A_TRANSFER = 33;
+    static final int A_CAST = 34;           // arg: (party member id << 16) | ability id
     static final int NO_BUTTON = Integer.MIN_VALUE;
     private static final int T_PAGE = 30;   // tab press, handled here
 
@@ -53,6 +54,7 @@ final class CompanionView extends View {
     static final int PAGE_CONTROLS = 2;
     static final int PAGE_SPEED = 3;
     static final int PAGE_SCREENS = 4;
+    static final int PAGE_PSYNERGY = 5;
 
     static final int SLOTS = 6; // slot 0 is the quick-save slot
 
@@ -201,6 +203,12 @@ final class CompanionView extends View {
         invalidate();
     }
 
+    void showMain() {
+        page = PAGE_MAIN;
+        scrollY = 0;
+        invalidate();
+    }
+
     int page() {
         return page;
     }
@@ -227,6 +235,9 @@ final class CompanionView extends View {
             case PAGE_SCREENS:
                 drawScreensPage(c, w, h, pad);
                 break;
+            case PAGE_PSYNERGY:
+                drawPsynergyPage(c, w, h, pad);
+                break;
             default:
                 drawMain(c, w, h, pad);
                 break;
@@ -252,7 +263,7 @@ final class CompanionView extends View {
         if (battle) {
             rows.add(row(fast, new Btn(A_QUICK_SAVE, 0, "Quick save", null, 0), enemies, settings));
         } else {
-            rows.add(row(new Btn(A_PSYNERGY, 0, "Psynergy", null, 0), new Btn(A_DJINN, 0, "Djinn", null, 0),
+            rows.add(row(new Btn(T_PAGE, PAGE_PSYNERGY, "Psynergy", null, 0), new Btn(A_DJINN, 0, "Djinn", null, 0),
                     new Btn(A_ITEMS, 0, "Items", null, 0), new Btn(A_STATUS, 0, "Status", null, 0)));
             rows.add(row(new Btn(A_L, 0, "L shortcut", null, 0), new Btn(A_R, 0, "R shortcut", null, 0), fast));
             rows.add(row(new Btn(A_QUICK_SAVE, 0, "Quick save", null, 0), new Btn(A_QUICK_LOAD, 0, "Quick load", null, 0),
@@ -477,6 +488,87 @@ final class CompanionView extends View {
         text.setColor(TEXT_3);
         wrapText(c, "100% is full speed. If this reads lower while fast forward is off, tell Claude the number.",
                 pad, w - pad, top + 20 * dp, 16 * dp);
+    }
+
+    private void drawPsynergyPage(Canvas c, float w, float h, float pad) {
+        float bh = 40 * dp;
+        layoutRow(row(new Btn(T_PAGE, PAGE_MAIN, "Back", null, 0),
+                new Btn(A_PSYNERGY, 0, "Game's Psynergy menu", null, 0)), pad, w - pad, pad, bh);
+        float top = pad + bh + 8 * dp;
+        GameState s = state;
+        if (s == null || s.inBattle) {
+            centerText(c, s == null ? "Starting…" : "Field Psynergy works outside battle",
+                    w / 2, (top + h) / 2, 15, TEXT_2);
+            return;
+        }
+        text.setTextSize(12 * dp);
+        text.setColor(TEXT_2);
+        top = wrapText(c, "Tap a Psynergy to use it. Healing ones ask who to heal on the game screen.",
+                pad, w - pad, top + 10 * dp, 15 * dp) + 10 * dp;
+
+        listTop = top;
+        listBottom = h - pad;
+        float gap = 6 * dp;
+        float rh = 42 * dp;
+        float headH = 26 * dp;
+        int cols = 3;
+        float cw = (w - 2 * pad - (cols - 1) * gap) / cols;
+
+        // Measure first, so scrolling can be clamped.
+        float content = 0;
+        for (GameState.Fighter f : s.party) {
+            if (f.fieldPsynergy.length == 0) {
+                continue;
+            }
+            int rows = (f.fieldPsynergy.length + cols - 1) / cols;
+            content += headH + rows * (rh + gap) + 6 * dp;
+        }
+        if (content == 0) {
+            centerText(c, "Nobody in the party has field Psynergy yet", w / 2, (top + h) / 2, 14, TEXT_2);
+            return;
+        }
+        float maxScroll = Math.max(0, content - (listBottom - listTop));
+        scrollY = Math.max(0, Math.min(maxScroll, scrollY));
+
+        c.save();
+        c.clipRect(0, listTop, w, listBottom);
+        float y = listTop - scrollY;
+        for (GameState.Fighter f : s.party) {
+            if (f.fieldPsynergy.length == 0) {
+                continue;
+            }
+            bold(true);
+            text.setTextSize(14 * dp);
+            text.setColor(TEXT);
+            c.drawText(f.name, pad, y + 17 * dp, text);
+            bold(false);
+            text.setTextSize(12 * dp);
+            text.setColor(TEXT_2);
+            text.setTextAlign(Paint.Align.RIGHT);
+            c.drawText("PP " + f.pp + "/" + f.maxPp, w - pad, y + 17 * dp, text);
+            text.setTextAlign(Paint.Align.LEFT);
+            y += headH;
+            for (int i = 0; i < f.fieldPsynergy.length; i++) {
+                int id = f.fieldPsynergy[i];
+                float x = pad + (i % cols) * (cw + gap);
+                float yy = y + (i / cols) * (rh + gap);
+                Btn b = new Btn(A_CAST, (f.id << 16) | id, GameState.psynergyName(id), null, 0);
+                b.inList = true;
+                b.rect.set(x, yy, x + cw, yy + rh);
+                buttons.add(b);
+                drawButton(c, b);
+            }
+            y += ((f.fieldPsynergy.length + cols - 1) / cols) * (rh + gap) + 6 * dp;
+        }
+        c.restore();
+        if (maxScroll > 0) {
+            float trackH = listBottom - listTop;
+            float thumbH = Math.max(24 * dp, trackH * trackH / content);
+            float thumbY = listTop + (trackH - thumbH) * (scrollY / maxScroll);
+            tmp.set(w - 4 * dp, thumbY, w - 1 * dp, thumbY + thumbH);
+            fill.setColor(TEXT_3);
+            c.drawRoundRect(tmp, 2 * dp, 2 * dp, fill);
+        }
     }
 
     private void drawScreensPage(Canvas c, float w, float h, float pad) {
@@ -911,6 +1003,9 @@ final class CompanionView extends View {
             return;
         }
         if (b.action == T_PAGE) {
+            if (page != b.arg) {
+                scrollY = 0;
+            }
             page = b.arg;
             confirmSlot = -1;
             invalidate();
@@ -935,7 +1030,7 @@ final class CompanionView extends View {
     }
 
     private boolean listVisible() {
-        return page == PAGE_CONTROLS && ctlSelected == NO_BUTTON;
+        return (page == PAGE_CONTROLS && ctlSelected == NO_BUTTON) || page == PAGE_PSYNERGY;
     }
 
     private Btn hit(float x, float y) {

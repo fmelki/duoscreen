@@ -40,6 +40,7 @@ struct DuoCore {
 	struct VFile* save;
 	bool resampling;
 	unsigned outRate;
+	double rateAdjust;
 	struct mAudioResampler resampler;
 	struct mAudioBuffer out;
 };
@@ -229,6 +230,15 @@ void duo_set_output_rate(DuoCore* duo, unsigned rate) {
 	mAudioResamplerSetDestination(&duo->resampler, &duo->out, rate);
 	duo->outRate = rate;
 	duo->resampling = true;
+	if (duo->rateAdjust <= 0) {
+		duo->rateAdjust = 1.0;
+	}
+}
+
+void duo_set_rate_adjust(DuoCore* duo, double factor) {
+	if (factor > 0.9 && factor < 1.1) {
+		duo->rateAdjust = factor;
+	}
 }
 
 size_t duo_read_audio(DuoCore* duo, int16_t* out, size_t maxFrames) {
@@ -239,7 +249,7 @@ size_t duo_read_audio(DuoCore* duo, int16_t* out, size_t maxFrames) {
 	if (!duo->resampling) {
 		return mAudioBufferRead(buf, out, maxFrames);
 	}
-	mAudioResamplerSetSource(&duo->resampler, buf, duo->core->audioSampleRate(duo->core), true);
+	mAudioResamplerSetSource(&duo->resampler, buf, duo->core->audioSampleRate(duo->core) * duo->rateAdjust, true);
 	mAudioResamplerProcess(&duo->resampler);
 	return mAudioBufferRead(&duo->out, out, maxFrames);
 }

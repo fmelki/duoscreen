@@ -66,6 +66,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
     private CompanionPresentation presentation;
     private EmuThread emu;
     private RenderThread render;
+    private VsyncClock vsync;
     private final MacroPlayer macro = new MacroPlayer();
     private final ConcurrentLinkedQueue<int[]> commands = new ConcurrentLinkedQueue<>();
 
@@ -82,6 +83,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
     private volatile boolean fastHeld;
     private volatile boolean speedChanged;
     private volatile GameState latest;
+    private volatile int[] castRequest; // {party member id, ability id} for the touch Psynergy list
 
     // Main-thread-only state
     private final java.util.HashMap<Integer, Integer> held = new java.util.HashMap<>(); // button -> function
@@ -221,6 +223,8 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         secondDisplay = findSecondDisplay();
         applyScreens(settings.screens, false);
         hideSystemBars();
+        vsync = new VsyncClock();
+        vsync.start();
         render = new RenderThread();
         render.start();
         emu = new EmuThread();
@@ -567,6 +571,9 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         if (render != null) {
             render.shutdown();
         }
+        if (vsync != null) {
+            vsync.stop();
+        }
         if (presentation != null) {
             presentation.dismiss();
         }
@@ -832,6 +839,22 @@ public final class MainActivity extends Activity implements CompanionView.Listen
             case CompanionView.A_EXPORT_SAVE:
                 exportSave();
                 break;
+            case CompanionView.A_CAST: {
+                GameState st = latest;
+                if (st == null || st.inBattle) {
+                    toast("Field Psynergy works outside battle");
+                } else if (macro.busy() || castRequest != null) {
+                    toast("Just a moment");
+                } else {
+                    castRequest = new int[] {arg >>> 16, arg & 0xFFFF};
+                    // Go back to the main panel so the game screen is in view while it casts.
+                    CompanionView view = companion;
+                    if (view != null) {
+                        view.post(view::showMain);
+                    }
+                }
+                break;
+            }
             case CompanionView.A_TRANSFER:
                 Toast.makeText(this, "Choose your Golden Sun 1 .gba file", Toast.LENGTH_LONG).show();
                 pickFile(REQ_GS1_ROM);
@@ -997,6 +1020,12 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         private final GameState.Tracker tracker = new GameState.Tracker();
         private AudioTrack track;
         private int outputRate;
+        private int written;        // audio frames handed to the track
+        private int targetQueue;    // audio frames we aim to keep queued
+        private double fpsScale = 1.0;
+        private long seenTick;
+        private long halfTick;
+        private long clockNext;
         private long frames;
         private long lastRead;
 
@@ -1023,6 +1052,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
             }
             outputRate = deviceSampleRate();
             Emulator.nativeSetOutputRate(outputRate);
+            loadPsynergyNames();
             track = createTrack(outputRate);
 
             final double frameNs = 1e9 / GBA_FPS;
@@ -1055,6 +1085,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                     if (track != null && track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) {
                         track.pause();
                         track.flush();
+                        written = 0;
                     }
                     long now = System.nanoTime();
                     if (!wasFast || speedChanged) {
@@ -1097,17 +1128,17 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                     if (track != null && track.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
                         track.play();
                     }
-                    stepFrame(true);
-                    meterFrames++;
-                    publishFrame();
-                    if (track == null) {
-                        // No sound output: keep time with the clock instead.
-                        timerNext += (long) frameNs;
-                        long now = System.nanoTime();
-                        if (now - timerNext > 100_000_000L) {
-                            timerNext = now;
-                        }
-                        sleepUntil(timerNext);
+                    // One game frame per screen refresh keeps motion even; sound is nudged to match.
+                    long tick = vsync.await(seenTick, 25);
+                    boolean timedOut = tick == seenTick;
+                    seenTick = tick;
+                    int n = framesForRefresh(timedOut, frameNs);
+                    for (int i = 0; i < n; i++) {
+                        stepFrame(true);
+                        meterFrames++;
+                    }
+                    if (n > 0) {
+                        publishFrame();
                     }
                 }
 
@@ -1130,24 +1161,228 @@ public final class MainActivity extends Activity implements CompanionView.Listen
             Emulator.nativeClose();
         }
 
-        /** Runs one game frame. With sound on, the blocking write keeps the game at real speed. */
+        private CastTask cast;
+
+        /** Reads the field Psynergy names out of the user's ROM. */
+        private void loadPsynergyNames() {
+            if (!Emulator.nativeTextOpen(romFile.getAbsolutePath())) {
+                return;
+            }
+            for (int id = GameState.FIELD_PSYNERGY.nextSetBit(0); id >= 0; id = GameState.FIELD_PSYNERGY.nextSetBit(id + 1)) {
+                String name = Emulator.nativeTextGet(GameState.ABILITY_NAME_BASE + id);
+                if (name != null && !name.trim().isEmpty()) {
+                    GameState.PSY_NAMES.put(id, name.trim());
+                }
+            }
+        }
+
+        /**
+         * Casts one field Psynergy through the game's own menu: open it, pick a character, switch with R
+         * until the right character's list is showing, move down to the ability, and press A.
+         * It reads the menu's list from memory between steps, so it adapts to the party.
+         */
+        private final class CastTask {
+            final int member;
+            final int ability;
+            int phase;
+            int wait;
+            int hold;
+            int holdKeys;
+            int tries;
+            int downs;
+            boolean done;
+            private final byte[] list = new byte[64];
+
+            CastTask(int member, int ability) {
+                this.member = member;
+                this.ability = ability;
+            }
+
+            private void press(int keys, int gap) {
+                holdKeys = keys;
+                hold = 3;
+                wait = gap;
+            }
+
+            int next() {
+                if (hold > 0) {
+                    hold--;
+                    return holdKeys;
+                }
+                if (wait > 0) {
+                    wait--;
+                    return 0;
+                }
+                switch (phase) {
+                    case 0:
+                        press(Emulator.KEY_SELECT, 20);
+                        phase = 1;
+                        break;
+                    case 1:
+                        press(Emulator.KEY_A, 30);
+                        phase = 2;
+                        break;
+                    case 2:
+                        press(Emulator.KEY_A, 45);
+                        phase = 3;
+                        break;
+                    case 3: {
+                        int[] shown = readMenuList();
+                        int index = indexOf(shown, ability);
+                        int partySize = Math.max(1, latest != null ? latest.party.size() : 1);
+                        if (index >= 0 && (matchesMember(shown) || tries >= partySize)) {
+                            downs = index;
+                            phase = 4;
+                            return next();
+                        }
+                        if (tries < partySize * 2) {
+                            tries++;
+                            press(Emulator.KEY_R, 30);
+                        } else {
+                            phase = 9; // couldn't find it: back out
+                            downs = 3;
+                            toast("Couldn't find that Psynergy in the menu");
+                            return next();
+                        }
+                        break;
+                    }
+                    case 4:
+                        if (downs > 0) {
+                            downs--;
+                            press(Emulator.KEY_DOWN, 6);
+                        } else {
+                            press(Emulator.KEY_A, 10);
+                            phase = 5;
+                        }
+                        break;
+                    case 9:
+                        if (downs > 0) {
+                            downs--;
+                            press(Emulator.KEY_B, 15);
+                        } else {
+                            done = true;
+                        }
+                        break;
+                    default:
+                        done = true;
+                        break;
+                }
+                if (hold > 0) {
+                    hold--;
+                    return holdKeys;
+                }
+                return 0;
+            }
+
+            private int[] readMenuList() {
+                Emulator.nativeReadMem(GameState.MENU_PSY_LIST, list, list.length);
+                int[] out = new int[32];
+                int n = 0;
+                for (int k = 0; k < 32; k++) {
+                    int v = GameState.u16(list, 2 * k);
+                    if (v == 0) {
+                        break;
+                    }
+                    out[n++] = v;
+                }
+                return java.util.Arrays.copyOf(out, n);
+            }
+
+            private boolean matchesMember(int[] shown) {
+                GameState s = latest;
+                if (s == null) {
+                    return true;
+                }
+                for (GameState.Fighter f : s.party) {
+                    if (f.id == member) {
+                        return java.util.Arrays.equals(f.fieldPsynergy, shown);
+                    }
+                }
+                return true;
+            }
+        }
+
+        private static int indexOf(int[] a, int v) {
+            for (int i = 0; i < a.length; i++) {
+                if (a[i] == v) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        /** How many game frames to run for this display refresh. */
+        private int framesForRefresh(boolean timedOut, double frameNs) {
+            long now = System.nanoTime();
+            double p = vsync.periodNs();
+            if (!timedOut && Math.abs(p - 1e9 / 60) < 800_000) {
+                fpsScale = (1e9 / p) / GBA_FPS;
+                clockNext = 0;
+                return 1;
+            }
+            if (!timedOut && Math.abs(p - 1e9 / 120) < 500_000) {
+                fpsScale = (1e9 / (2 * p)) / GBA_FPS;
+                clockNext = 0;
+                return (++halfTick & 1) == 0 ? 1 : 0;
+            }
+            // Other refresh rates, or no refresh signal: run by the clock at the GBA's own rate.
+            fpsScale = 1.0;
+            if (clockNext == 0 || now - clockNext > 100_000_000L) {
+                clockNext = now;
+            }
+            int frames = 0;
+            while (clockNext <= now && frames < 3) {
+                clockNext += (long) frameNs;
+                frames++;
+            }
+            return frames;
+        }
+
+        /** Runs one game frame and queues its sound, keeping the sound queue at a steady level. */
         private void stepFrame(boolean withSound) {
             int period = Settings.TURBO_PERIODS[settings.turboIndex];
             boolean turboOn = (frames % period) < period / 2;
             int pad = padKeys | (turboOn ? turboKeys : 0);
+            int[] req = castRequest;
+            if (req != null && cast == null) {
+                cast = new CastTask(req[0], req[1]);
+            }
+            int castKeys = 0;
+            if (cast != null) {
+                castKeys = cast.next();
+                if (cast.done) {
+                    cast = null;
+                    castRequest = null;
+                }
+            }
             int keys;
             if (linkMode) {
                 boolean peer = controlPeer;
                 Emulator.nativeLinkSetKeys(peer ? pad : 0);
                 keys = (peer ? 0 : pad) | macro.next();
             } else {
-                keys = pad | macro.next();
+                keys = pad | macro.next() | castKeys;
             }
             Emulator.nativeRunFrame(keys);
             frames++;
             int n = Emulator.nativeReadAudio(audio);
             if (withSound && track != null && n > 0) {
-                track.write(audio, 0, n * 2, AudioTrack.WRITE_BLOCKING);
+                int head = track.getPlaybackHeadPosition();
+                int queued = written - head;
+                if (queued < 0) {
+                    queued = 0;
+                    written = head;
+                }
+                if (queued < targetQueue * 4) {
+                    int w = track.write(audio, 0, n * 2, AudioTrack.WRITE_NON_BLOCKING);
+                    if (w > 0) {
+                        written += w / 2;
+                    }
+                }
+                // Slightly more sound per frame when the queue runs low, slightly less when it's high.
+                double err = Math.max(-1.0, Math.min(1.0, (targetQueue - queued) / (double) targetQueue));
+                double ratio = 1.0 + err * 0.005;
+                Emulator.nativeSetRateAdjust(fpsScale / ratio);
             }
         }
 
@@ -1295,6 +1530,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         private AudioTrack createTrack(int rate) {
             try {
                 int min = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+                targetQueue = Math.max(min / 4, rate / 20); // ~50 ms of sound
                 return new AudioTrack.Builder()
                         .setAudioAttributes(new AudioAttributes.Builder()
                                 .setUsage(AudioAttributes.USAGE_GAME)
@@ -1305,7 +1541,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                                 .setSampleRate(rate)
                                 .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                                 .build())
-                        .setBufferSizeInBytes(Math.max(min * 2, rate / 12 * 4))
+                        .setBufferSizeInBytes(Math.max(min * 4, rate / 4 * 4))
                         .setTransferMode(AudioTrack.MODE_STREAM)
                         .build();
             } catch (RuntimeException e) {

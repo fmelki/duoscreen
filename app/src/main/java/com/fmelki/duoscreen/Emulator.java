@@ -30,6 +30,8 @@ final class Emulator {
     static native int nativeAudioRate();
     /** Resamples game audio to the device's own output rate. */
     static native void nativeSetOutputRate(int rate);
+    /** Nudges the sound so it stays in step with display-paced frames (1.0 = exact). */
+    static native void nativeSetRateAdjust(double factor);
     static native int nativeReadAudio(short[] interleavedStereo);
     static native void nativeReadMem(int address, byte[] out, int length);
     /** Writes the current battery save (raw, same format as RetroArch's .srm). */
@@ -40,6 +42,11 @@ final class Emulator {
     static native void nativeLinkClose();
     static native void nativeLinkSetKeys(int keys);
     static native boolean nativeGetLinkFrame(int[] argb);
+
+    /** Opens the text decoder over the ROM file, for reading names such as Psynergy. */
+    static native boolean nativeTextOpen(String romPath);
+    /** Decodes one string from the ROM, or null. */
+    static native String nativeTextGet(int index);
 
     static native boolean nativeSaveState(String path);
     static native boolean nativeLoadState(String path);
