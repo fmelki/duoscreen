@@ -600,6 +600,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         switch (code) {
             case KeyEvent.KEYCODE_BACK:
             case KeyEvent.KEYCODE_HOME:
+            case KeyEvent.KEYCODE_BUTTON_MODE:
             case KeyEvent.KEYCODE_VOLUME_UP:
             case KeyEvent.KEYCODE_VOLUME_DOWN:
             case KeyEvent.KEYCODE_VOLUME_MUTE:
@@ -1080,6 +1081,17 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                     runCommand(cmd[0], cmd[1]);
                 }
 
+                if (castRequest != null || cast != null) {
+                    // Run the menu steps unthrottled (no sound) so a cast takes a blink.
+                    int guard = 0;
+                    do {
+                        stepFrame(false);
+                        meterFrames++;
+                    } while ((castRequest != null || cast != null) && ++guard < 1200);
+                    publishFrame();
+                    maybeReadState();
+                    continue;
+                }
                 boolean fast = fastToggle || fastHeld;
                 if (fast) {
                     if (track != null && track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) {
@@ -1190,6 +1202,8 @@ public final class MainActivity extends Activity implements CompanionView.Listen
             int holdKeys;
             int tries;
             int downs;
+            int polls;
+            int[] previous = new int[0];
             boolean done;
             private final byte[] list = new byte[64];
 
@@ -1215,19 +1229,27 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                 }
                 switch (phase) {
                     case 0:
-                        press(Emulator.KEY_SELECT, 20);
+                        previous = readMenuList();
+                        press(Emulator.KEY_SELECT, 16);
                         phase = 1;
                         break;
                     case 1:
-                        press(Emulator.KEY_A, 30);
+                        press(Emulator.KEY_A, 20);
                         phase = 2;
                         break;
                     case 2:
-                        press(Emulator.KEY_A, 45);
+                        press(Emulator.KEY_A, 0);
+                        polls = 0;
                         phase = 3;
                         break;
                     case 3: {
+                        // Wait until the game shows a character's list (or a new one after pressing R).
                         int[] shown = readMenuList();
+                        boolean fresh = shown.length > 0 && (tries == 0 ? polls >= 10 || !java.util.Arrays.equals(shown, previous)
+                                : !java.util.Arrays.equals(shown, previous));
+                        if (!fresh && polls++ < 120) {
+                            return 0;
+                        }
                         int index = indexOf(shown, ability);
                         int partySize = Math.max(1, latest != null ? latest.party.size() : 1);
                         if (index >= 0 && (matchesMember(shown) || tries >= partySize)) {
@@ -1235,12 +1257,14 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                             phase = 4;
                             return next();
                         }
-                        if (tries < partySize * 2) {
+                        if (shown.length > 0 && tries < partySize * 2) {
                             tries++;
-                            press(Emulator.KEY_R, 30);
+                            previous = shown;
+                            polls = 0;
+                            press(Emulator.KEY_R, 0);
                         } else {
                             phase = 9; // couldn't find it: back out
-                            downs = 3;
+                            downs = 4;
                             toast("Couldn't find that Psynergy in the menu");
                             return next();
                         }
@@ -1274,14 +1298,18 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                 return 0;
             }
 
+            /** The game's on-screen Psynergy list, as ability IDs (flag bits removed). Empty if not showing. */
             private int[] readMenuList() {
                 Emulator.nativeReadMem(GameState.MENU_PSY_LIST, list, list.length);
                 int[] out = new int[32];
                 int n = 0;
                 for (int k = 0; k < 32; k++) {
-                    int v = GameState.u16(list, 2 * k);
+                    int v = GameState.u16(list, 2 * k) & 0x3FF;
                     if (v == 0) {
                         break;
+                    }
+                    if (!GameState.FIELD_PSYNERGY.get(v)) {
+                        return new int[0]; // not a field Psynergy list (stale or unrelated data)
                     }
                     out[n++] = v;
                 }
