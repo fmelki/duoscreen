@@ -1,0 +1,16 @@
+# Build output
+.gradle/
+build/
+app/build/
+app/.cxx/
+local.properties
+*.apk
+*.aab
+# The emulator core is fetched at build time
+third_party/
+# Never commit game files or saves
+*.gba
+*.sav
+*.srm
+*.ss
+*.state

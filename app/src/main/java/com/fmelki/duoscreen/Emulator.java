@@ -1,0 +1,35 @@
+package com.fmelki.duoscreen;
+
+/** Native bridge to the mGBA-based core. Call only from the emulation thread. */
+final class Emulator {
+    static {
+        System.loadLibrary("duoscreen");
+    }
+
+    static final int WIDTH = 240;
+    static final int HEIGHT = 160;
+
+    // GBA key bits
+    static final int KEY_A = 1;
+    static final int KEY_B = 1 << 1;
+    static final int KEY_SELECT = 1 << 2;
+    static final int KEY_START = 1 << 3;
+    static final int KEY_RIGHT = 1 << 4;
+    static final int KEY_LEFT = 1 << 5;
+    static final int KEY_UP = 1 << 6;
+    static final int KEY_DOWN = 1 << 7;
+    static final int KEY_R = 1 << 8;
+    static final int KEY_L = 1 << 9;
+
+    private Emulator() {}
+
+    static native boolean nativeOpen(String romPath, String savePath);
+    static native void nativeClose();
+    static native void nativeRunFrame(int keys);
+    static native void nativeGetFrame(int[] argb);
+    static native int nativeAudioRate();
+    static native int nativeReadAudio(short[] interleavedStereo);
+    static native void nativeReadMem(int address, byte[] out, int length);
+    static native boolean nativeSaveState(String path);
+    static native boolean nativeLoadState(String path);
+}

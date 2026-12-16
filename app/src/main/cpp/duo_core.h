@@ -1,0 +1,63 @@
+// DuoScreen core bridge: a thin, portable wrapper around libmgba.
+// Used by the Linux test harness here and by the Android JNI layer.
+#ifndef DUO_CORE_H
+#define DUO_CORE_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define DUO_WIDTH 240
+#define DUO_HEIGHT 160
+
+// GBA key bits (same order as the hardware KEYINPUT register)
+enum {
+	DUO_KEY_A = 1 << 0,
+	DUO_KEY_B = 1 << 1,
+	DUO_KEY_SELECT = 1 << 2,
+	DUO_KEY_START = 1 << 3,
+	DUO_KEY_RIGHT = 1 << 4,
+	DUO_KEY_LEFT = 1 << 5,
+	DUO_KEY_UP = 1 << 6,
+	DUO_KEY_DOWN = 1 << 7,
+	DUO_KEY_R = 1 << 8,
+	DUO_KEY_L = 1 << 9,
+};
+
+typedef struct DuoCore DuoCore;
+
+// Opens the ROM and attaches the battery save file (created if missing).
+DuoCore* duo_open(const char* romPath, const char* savePath);
+void duo_close(DuoCore*);
+
+void duo_reset(DuoCore*);
+void duo_set_keys(DuoCore*, uint32_t keys);
+void duo_run_frame(DuoCore*);
+uint32_t duo_frame_count(DuoCore*);
+
+// 240x160 pixels, 32-bit XBGR8888 (R in the low byte), stride DUO_WIDTH.
+const uint32_t* duo_framebuffer(DuoCore*);
+
+unsigned duo_audio_rate(DuoCore*);
+// Reads up to maxFrames stereo frames (interleaved L/R int16). Returns frames read.
+size_t duo_read_audio(DuoCore*, int16_t* out, size_t maxFrames);
+
+// Copies len bytes of GBA memory starting at addr (bus addresses, e.g. 0x02000000).
+void duo_read_mem(DuoCore*, uint32_t addr, uint8_t* out, size_t len);
+void duo_write8(DuoCore*, uint32_t addr, uint8_t value);
+// Writes 32 bits anywhere, including patching the in-memory ROM copy (testing only).
+void duo_patch32(DuoCore*, uint32_t addr, uint32_t value);
+
+// Save states to/from files. Returns true on success.
+bool duo_save_state(DuoCore*, const char* path);
+bool duo_load_state(DuoCore*, const char* path);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
