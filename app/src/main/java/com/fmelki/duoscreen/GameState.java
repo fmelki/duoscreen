@@ -44,6 +44,8 @@ final class GameState {
 
     /** Field menu list the game builds when you pick a character's Psynergy (u16 IDs, 0-terminated). */
     static final int MENU_PSY_LIST = 0x03002944;
+    /** Start of the Psynergy list's cursor position (copies at +0x00, +0x28 and +0x30). */
+    static final int MENU_CURSOR = 0x03007DE4;
     /** Where ability names start among the ROM's strings (ability n's name is string base + n). */
     static final int ABILITY_NAME_BASE = 679;
 

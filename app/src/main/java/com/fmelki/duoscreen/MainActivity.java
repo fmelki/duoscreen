@@ -1204,8 +1204,13 @@ public final class MainActivity extends Activity implements CompanionView.Listen
             int downs;
             int polls;
             int[] previous = new int[0];
+            int target;
+            int listLength;
+            int lastCursor;
+            int presses;
             boolean done;
             private final byte[] list = new byte[64];
+            private final byte[] cursorBytes = new byte[0x34];
 
             CastTask(int member, int ability) {
                 this.member = member;
@@ -1253,7 +1258,10 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                         int index = indexOf(shown, ability);
                         int partySize = Math.max(1, latest != null ? latest.party.size() : 1);
                         if (index >= 0 && (matchesMember(shown) || tries >= partySize)) {
-                            downs = index;
+                            target = index;
+                            listLength = shown.length;
+                            presses = 0;
+                            polls = 0;
                             phase = 4;
                             return next();
                         }
@@ -1270,14 +1278,59 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                         }
                         break;
                     }
-                    case 4:
+                    case 4: {
+                        // Move the menu cursor onto the ability, watching where it really is.
+                        int cursor = readCursor(listLength);
+                        if (cursor < 0) {
+                            // The cursor isn't readable while the menu is still opening: wait for it.
+                            if (polls++ < 60) {
+                                return 0;
+                            }
+                            // Still can't see it: give the menu time to settle, then count presses.
+                            downs = target;
+                            wait = 24;
+                            phase = 7;
+                            return 0;
+                        }
+                        polls = 0;
+                        if (cursor == target) {
+                            wait = 2;
+                            phase = 8;
+                            return 0;
+                        }
+                        if (++presses > 60) {
+                            phase = 9;
+                            downs = 4;
+                            toast("Couldn't reach that Psynergy in the menu");
+                            return next();
+                        }
+                        lastCursor = cursor;
+                        polls = 0;
+                        press(cursor < target ? Emulator.KEY_DOWN : Emulator.KEY_UP, 0);
+                        phase = 6;
+                        break;
+                    }
+                    case 6: {
+                        // Wait for the cursor to move; if the menu ignored the press, press again.
+                        int cursor = readCursor(listLength);
+                        if (cursor != lastCursor || polls++ >= 30) {
+                            phase = 4;
+                            return next();
+                        }
+                        return 0;
+                    }
+                    case 7:
                         if (downs > 0) {
                             downs--;
-                            press(Emulator.KEY_DOWN, 6);
+                            press(Emulator.KEY_DOWN, 8);
                         } else {
-                            press(Emulator.KEY_A, 10);
-                            phase = 5;
+                            phase = 8;
+                            return next();
                         }
+                        break;
+                    case 8:
+                        press(Emulator.KEY_A, 10);
+                        phase = 5;
                         break;
                     case 9:
                         if (downs > 0) {
@@ -1296,6 +1349,19 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                     return holdKeys;
                 }
                 return 0;
+            }
+
+            /**
+             * The menu cursor's position in the list, or -1 if it can't be read. The game keeps it in three
+             * places while the list is open; trust it only when they agree.
+             */
+            private int readCursor(int length) {
+                Emulator.nativeReadMem(GameState.MENU_CURSOR, cursorBytes, cursorBytes.length);
+                int a = cursorBytes[0] & 0xFF;
+                int b = cursorBytes[0x28] & 0xFF;
+                int c = cursorBytes[0x30] & 0xFF;
+                int value = a == b || a == c ? a : (b == c ? b : -1);
+                return value >= 0 && value < Math.max(1, length) ? value : -1;
             }
 
             /** The game's on-screen Psynergy list, as ability IDs (flag bits removed). Empty if not showing. */
