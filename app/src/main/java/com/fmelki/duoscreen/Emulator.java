@@ -28,6 +28,8 @@ final class Emulator {
     static native void nativeRunFrame(int keys);
     static native void nativeGetFrame(int[] argb);
     static native int nativeAudioRate();
+    /** Resamples game audio to the device's own output rate. */
+    static native void nativeSetOutputRate(int rate);
     static native int nativeReadAudio(short[] interleavedStereo);
     static native void nativeReadMem(int address, byte[] out, int length);
     static native boolean nativeSaveState(String path);

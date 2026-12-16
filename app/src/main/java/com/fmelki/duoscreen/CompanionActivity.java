@@ -49,4 +49,13 @@ public final class CompanionActivity extends Activity {
         }
         return super.dispatchGenericMotionEvent(event);
     }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        MainActivity main = MainActivity.instance;
+        if (main != null) {
+            main.onBackPressed();
+        }
+    }
 }

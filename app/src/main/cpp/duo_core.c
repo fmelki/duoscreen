@@ -4,6 +4,7 @@
 #include <mgba/core/core.h>
 #include <mgba/core/serialize.h>
 #include <mgba-util/audio-buffer.h>
+#include <mgba-util/audio-resampler.h>
 #include <mgba-util/vfs.h>
 
 #include <stdlib.h>
@@ -21,6 +22,10 @@ struct DuoCore {
 	struct mCore* core;
 	mColor* video;
 	struct VFile* save;
+	bool resampling;
+	unsigned outRate;
+	struct mAudioResampler resampler;
+	struct mAudioBuffer out;
 };
 
 DuoCore* duo_open(const char* romPath, const char* savePath) {
@@ -58,6 +63,10 @@ void duo_close(DuoCore* duo) {
 	if (!duo) {
 		return;
 	}
+	if (duo->resampling) {
+		mAudioResamplerDeinit(&duo->resampler);
+		mAudioBufferDeinit(&duo->out);
+	}
 	if (duo->core) {
 		duo->core->unloadROM(duo->core);
 		duo->core->deinit(duo->core);
@@ -87,7 +96,18 @@ const uint32_t* duo_framebuffer(DuoCore* duo) {
 }
 
 unsigned duo_audio_rate(DuoCore* duo) {
-	return duo->core->audioSampleRate(duo->core);
+	return duo->resampling ? duo->outRate : duo->core->audioSampleRate(duo->core);
+}
+
+void duo_set_output_rate(DuoCore* duo, unsigned rate) {
+	if (duo->resampling || !rate) {
+		return;
+	}
+	mAudioBufferInit(&duo->out, 0x4000, 2);
+	mAudioResamplerInit(&duo->resampler, mINTERPOLATOR_SINC);
+	mAudioResamplerSetDestination(&duo->resampler, &duo->out, rate);
+	duo->outRate = rate;
+	duo->resampling = true;
 }
 
 size_t duo_read_audio(DuoCore* duo, int16_t* out, size_t maxFrames) {
@@ -95,7 +115,12 @@ size_t duo_read_audio(DuoCore* duo, int16_t* out, size_t maxFrames) {
 	if (!buf) {
 		return 0;
 	}
-	return mAudioBufferRead(buf, out, maxFrames);
+	if (!duo->resampling) {
+		return mAudioBufferRead(buf, out, maxFrames);
+	}
+	mAudioResamplerSetSource(&duo->resampler, buf, duo->core->audioSampleRate(duo->core), true);
+	mAudioResamplerProcess(&duo->resampler);
+	return mAudioBufferRead(&duo->out, out, maxFrames);
 }
 
 void duo_read_mem(DuoCore* duo, uint32_t addr, uint8_t* out, size_t len) {

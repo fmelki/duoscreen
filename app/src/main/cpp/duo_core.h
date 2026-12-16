@@ -43,6 +43,8 @@ uint32_t duo_frame_count(DuoCore*);
 const uint32_t* duo_framebuffer(DuoCore*);
 
 unsigned duo_audio_rate(DuoCore*);
+// Resample to the device's output rate (e.g. 48000). After this, duo_audio_rate returns that rate.
+void duo_set_output_rate(DuoCore*, unsigned rate);
 // Reads up to maxFrames stereo frames (interleaved L/R int16). Returns frames read.
 size_t duo_read_audio(DuoCore*, int16_t* out, size_t maxFrames);
 

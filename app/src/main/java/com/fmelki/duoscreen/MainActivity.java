@@ -3,14 +3,16 @@ package com.fmelki.duoscreen;
 import android.app.Activity;
 import android.app.ActivityOptions;
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.hardware.display.DisplayManager;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
+import android.media.AudioManager;
 import android.media.AudioTrack;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Process;
 import android.view.Display;
 import android.view.InputDevice;
 import android.view.KeyEvent;
@@ -25,6 +27,7 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.concurrent.ConcurrentLinkedQueue;
 
 /** Top screen: runs the game and handles controller input. */
 public final class MainActivity extends Activity implements CompanionView.Listener {
@@ -33,41 +36,50 @@ public final class MainActivity extends Activity implements CompanionView.Listen
     private static final int REQ_ROM = 41;
     private static final int CMD_SAVE = 1;
     private static final int CMD_LOAD = 2;
+    private static final double GBA_FPS = 59.7275;
 
     private File romFile;
     private File saveFile;
-    private File quickState;
-    private SharedPreferences prefs;
+    private Settings settings;
 
     private GameView gameView;
     private CompanionView companion;
     private CompanionPresentation presentation;
     private EmuThread emu;
+    private RenderThread render;
     private final MacroPlayer macro = new MacroPlayer();
+    private final ConcurrentLinkedQueue<int[]> commands = new ConcurrentLinkedQueue<>();
+
+    // Shared frame between the emulation and drawing threads
+    private final Object frameLock = new Object();
+    private final int[] sharedPixels = new int[Emulator.WIDTH * Emulator.HEIGHT];
+    private boolean frameReady;
 
     private volatile int padKeys;
     private volatile int stickKeys;
     private volatile int hatKeys;
     private volatile boolean fastToggle;
     private volatile boolean fastHeld;
-    private volatile boolean fastAxis;
-    private volatile boolean swapAB;
-    private volatile boolean enemyInfo = true;
-    private volatile int pendingCommand;
+    private volatile boolean speedChanged;
     private volatile GameState latest;
+
+    // Main-thread-only state
+    private int listening = -1;
+    private boolean sawKeyL2;
+    private boolean sawKeyR2;
+    private boolean axisL2;
+    private boolean axisR2;
+    private long lastBack;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         instance = this;
-        prefs = getSharedPreferences("duoscreen", MODE_PRIVATE);
-        swapAB = prefs.getBoolean("swapAB", false);
-        enemyInfo = prefs.getBoolean("enemyInfo", true);
+        settings = new Settings(getSharedPreferences("duoscreen", MODE_PRIVATE));
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
         romFile = new File(getFilesDir(), "game.gba");
         saveFile = new File(getFilesDir(), "game.sav");
-        quickState = new File(getFilesDir(), "quick.ss");
 
         if (romFile.exists()) {
             startGame();
@@ -131,6 +143,8 @@ public final class MainActivity extends Activity implements CompanionView.Listen
             attachCompanion(view);
         }
         hideSystemBars();
+        render = new RenderThread();
+        render.start();
         emu = new EmuThread();
         emu.start();
     }
@@ -172,11 +186,62 @@ public final class MainActivity extends Activity implements CompanionView.Listen
     void attachCompanion(CompanionView view) {
         companion = view;
         view.setListener(this);
-        view.setToggles(fastToggle, enemyInfo, swapAB);
+        refreshCompanion();
+        refreshSlots();
         if (latest != null) {
             view.setState(latest);
         }
     }
+
+    private void refreshCompanion() {
+        CompanionView view = companion;
+        if (view == null) {
+            return;
+        }
+        view.setToggles(fastToggle, settings.enemyInfo);
+        view.setSpeedIndex(settings.speedIndex);
+        view.setKeyLabels(settings.keyLabels());
+        view.setListening(listening);
+    }
+
+    // ---------------------------------------------------------------- save states
+
+    private File slotFile(int slot) {
+        return new File(getFilesDir(), slot == 0 ? "quick.ss" : "slot" + slot + ".ss");
+    }
+
+    private File thumbFile(int slot) {
+        return new File(getFilesDir(), slot == 0 ? "quick.png" : "slot" + slot + ".png");
+    }
+
+    private static String slotName(int slot) {
+        return slot == 0 ? "quick save" : "slot " + slot;
+    }
+
+    /** Reads slot files and thumbnails. UI thread. */
+    void refreshSlots() {
+        CompanionView view = companion;
+        if (view == null) {
+            return;
+        }
+        CompanionView.Slot[] slots = new CompanionView.Slot[CompanionView.SLOTS];
+        for (int i = 0; i < slots.length; i++) {
+            CompanionView.Slot s = new CompanionView.Slot();
+            File f = slotFile(i);
+            s.exists = f.exists();
+            if (s.exists) {
+                s.time = f.lastModified();
+                File t = thumbFile(i);
+                if (t.exists()) {
+                    s.thumb = BitmapFactory.decodeFile(t.getAbsolutePath());
+                }
+            }
+            slots[i] = s;
+        }
+        view.setSlots(slots);
+    }
+
+    // ---------------------------------------------------------------- lifecycle
 
     private void hideSystemBars() {
         WindowInsetsController c = getWindow().getInsetsController();
@@ -211,9 +276,29 @@ public final class MainActivity extends Activity implements CompanionView.Listen
     }
 
     @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        if (listening >= 0) {
+            listening = -1;
+            refreshCompanion();
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (now - lastBack < 2000) {
+            super.onBackPressed();
+        } else {
+            lastBack = now;
+            Toast.makeText(this, "Press back again to exit", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    @Override
     protected void onDestroy() {
         if (emu != null) {
             emu.shutdown();
+        }
+        if (render != null) {
+            render.shutdown();
         }
         if (presentation != null) {
             presentation.dismiss();
@@ -238,53 +323,80 @@ public final class MainActivity extends Activity implements CompanionView.Listen
 
     boolean handleKey(KeyEvent e) {
         int code = e.getKeyCode();
-        boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
-        boolean up = e.getAction() == KeyEvent.ACTION_UP;
-        if (code == KeyEvent.KEYCODE_BUTTON_R2) {
-            if (down) {
-                fastHeld = true;
-            } else if (up) {
+        switch (code) {
+            case KeyEvent.KEYCODE_BACK:
+            case KeyEvent.KEYCODE_HOME:
+            case KeyEvent.KEYCODE_VOLUME_UP:
+            case KeyEvent.KEYCODE_VOLUME_DOWN:
+            case KeyEvent.KEYCODE_VOLUME_MUTE:
+            case KeyEvent.KEYCODE_POWER:
+                return false;
+            case KeyEvent.KEYCODE_BUTTON_L2:
+                sawKeyL2 = true;
+                break;
+            case KeyEvent.KEYCODE_BUTTON_R2:
+                sawKeyR2 = true;
+                break;
+            default:
+                break;
+        }
+        int action = e.getAction();
+        if (action != KeyEvent.ACTION_DOWN && action != KeyEvent.ACTION_UP) {
+            return false;
+        }
+        return onButton(code, action == KeyEvent.ACTION_DOWN, e.getRepeatCount());
+    }
+
+    private boolean onButton(int code, boolean down, int repeat) {
+        if (listening >= 0) {
+            if (down && repeat == 0) {
+                settings.bind(listening, code);
+                listening = -1;
+                padKeys = 0;
                 fastHeld = false;
+                refreshCompanion();
             }
             return true;
         }
-        int bit = mapKey(code);
-        if (bit == 0) {
+        int act = settings.actionFor(code);
+        if (act < 0) {
             return false;
         }
-        if (down) {
-            padKeys |= bit;
-        } else if (up) {
-            padKeys &= ~bit;
+        int bit = Settings.GBA_BITS[act];
+        if (bit != 0) {
+            if (down) {
+                padKeys |= bit;
+            } else {
+                padKeys &= ~bit;
+            }
+            return true;
+        }
+        if (act == Settings.ACT_FAST_HOLD) {
+            fastHeld = down;
+            return true;
+        }
+        if (!down || repeat > 0) {
+            return true;
+        }
+        switch (act) {
+            case Settings.ACT_FAST_TOGGLE:
+                fastToggle = !fastToggle;
+                refreshCompanion();
+                break;
+            case Settings.ACT_QUICK_SAVE:
+                commands.add(new int[] {CMD_SAVE, 0});
+                break;
+            case Settings.ACT_QUICK_LOAD:
+                if (slotFile(0).exists()) {
+                    commands.add(new int[] {CMD_LOAD, 0});
+                } else {
+                    toast("No quick save yet");
+                }
+                break;
+            default:
+                break;
         }
         return true;
-    }
-
-    private int mapKey(int code) {
-        switch (code) {
-            case KeyEvent.KEYCODE_BUTTON_B: // right face button
-                return swapAB ? Emulator.KEY_B : Emulator.KEY_A;
-            case KeyEvent.KEYCODE_BUTTON_A: // bottom face button
-                return swapAB ? Emulator.KEY_A : Emulator.KEY_B;
-            case KeyEvent.KEYCODE_BUTTON_L1:
-                return Emulator.KEY_L;
-            case KeyEvent.KEYCODE_BUTTON_R1:
-                return Emulator.KEY_R;
-            case KeyEvent.KEYCODE_BUTTON_START:
-                return Emulator.KEY_START;
-            case KeyEvent.KEYCODE_BUTTON_SELECT:
-                return Emulator.KEY_SELECT;
-            case KeyEvent.KEYCODE_DPAD_UP:
-                return Emulator.KEY_UP;
-            case KeyEvent.KEYCODE_DPAD_DOWN:
-                return Emulator.KEY_DOWN;
-            case KeyEvent.KEYCODE_DPAD_LEFT:
-                return Emulator.KEY_LEFT;
-            case KeyEvent.KEYCODE_DPAD_RIGHT:
-                return Emulator.KEY_RIGHT;
-            default:
-                return 0;
-        }
     }
 
     boolean handleMotion(MotionEvent e) {
@@ -294,8 +406,21 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         }
         stickKeys = directions(e.getAxisValue(MotionEvent.AXIS_X), e.getAxisValue(MotionEvent.AXIS_Y));
         hatKeys = directions(e.getAxisValue(MotionEvent.AXIS_HAT_X), e.getAxisValue(MotionEvent.AXIS_HAT_Y));
-        float trigger = Math.max(e.getAxisValue(MotionEvent.AXIS_RTRIGGER), e.getAxisValue(MotionEvent.AXIS_GAS));
-        fastAxis = trigger > 0.5f;
+        // Analog triggers become L2/R2 presses, unless the device already sends them as buttons.
+        if (!sawKeyL2) {
+            boolean l2 = Math.max(e.getAxisValue(MotionEvent.AXIS_LTRIGGER), e.getAxisValue(MotionEvent.AXIS_BRAKE)) > 0.5f;
+            if (l2 != axisL2) {
+                axisL2 = l2;
+                onButton(KeyEvent.KEYCODE_BUTTON_L2, l2, 0);
+            }
+        }
+        if (!sawKeyR2) {
+            boolean r2 = Math.max(e.getAxisValue(MotionEvent.AXIS_RTRIGGER), e.getAxisValue(MotionEvent.AXIS_GAS)) > 0.5f;
+            if (r2 != axisR2) {
+                axisR2 = r2;
+                onButton(KeyEvent.KEYCODE_BUTTON_R2, r2, 0);
+            }
+        }
         return true;
     }
 
@@ -308,10 +433,10 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         return k;
     }
 
-    // ---------------------------------------------------------------- touch menu
+    // ---------------------------------------------------------------- touch
 
     @Override
-    public void onAction(int action) {
+    public void onAction(int action, int arg) {
         GameState s = latest;
         boolean battle = s != null && s.inBattle;
         switch (action) {
@@ -347,31 +472,52 @@ public final class MainActivity extends Activity implements CompanionView.Listen
             case CompanionView.A_FAST:
                 fastToggle = !fastToggle;
                 break;
-            case CompanionView.A_SAVE:
-                pendingCommand = CMD_SAVE;
+            case CompanionView.A_QUICK_SAVE:
+                commands.add(new int[] {CMD_SAVE, 0});
                 break;
-            case CompanionView.A_LOAD:
-                if (quickState.exists()) {
-                    pendingCommand = CMD_LOAD;
+            case CompanionView.A_QUICK_LOAD:
+                if (slotFile(0).exists()) {
+                    commands.add(new int[] {CMD_LOAD, 0});
                 } else {
                     toast("No quick save yet");
                 }
                 break;
-            case CompanionView.A_ENEMY_INFO:
-                enemyInfo = !enemyInfo;
-                prefs.edit().putBoolean("enemyInfo", enemyInfo).apply();
+            case CompanionView.A_SLOT_SAVE:
+                commands.add(new int[] {CMD_SAVE, arg});
                 break;
-            case CompanionView.A_SWAP_AB:
-                swapAB = !swapAB;
+            case CompanionView.A_SLOT_LOAD:
+                if (slotFile(arg).exists()) {
+                    commands.add(new int[] {CMD_LOAD, arg});
+                }
+                break;
+            case CompanionView.A_ENEMY_INFO:
+                settings.setEnemyInfo(!settings.enemyInfo);
+                break;
+            case CompanionView.A_BIND:
+                listening = listening == arg ? -1 : arg;
                 padKeys = 0;
-                prefs.edit().putBoolean("swapAB", swapAB).apply();
+                break;
+            case CompanionView.A_RESET_CONTROLS:
+                listening = -1;
+                settings.resetControls();
+                toast("Controls reset");
+                break;
+            case CompanionView.A_SPEED:
+                settings.setSpeed(arg);
+                speedChanged = true;
+                break;
+            case CompanionView.A_PAGE:
+                if (arg != CompanionView.PAGE_CONTROLS) {
+                    listening = -1;
+                }
+                if (arg == CompanionView.PAGE_STATES) {
+                    refreshSlots();
+                }
                 break;
             default:
                 break;
         }
-        if (companion != null) {
-            companion.setToggles(fastToggle, enemyInfo, swapAB);
-        }
+        refreshCompanion();
     }
 
     private boolean fieldMacroAllowed(boolean battle) {
@@ -386,11 +532,67 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         runOnUiThread(() -> Toast.makeText(this, msg, Toast.LENGTH_SHORT).show());
     }
 
-    // ---------------------------------------------------------------- emulation
+    // ---------------------------------------------------------------- drawing thread
+
+    /** Draws the newest frame on the top screen, so waiting for the display never slows the game. */
+    private final class RenderThread extends Thread {
+        private volatile boolean running = true;
+
+        RenderThread() {
+            super("duoscreen-render");
+        }
+
+        void shutdown() {
+            running = false;
+            synchronized (frameLock) {
+                frameLock.notifyAll();
+            }
+            try {
+                join(1000);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        @Override
+        public void run() {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY);
+            int[] pixels = new int[Emulator.WIDTH * Emulator.HEIGHT];
+            Bitmap frame = Bitmap.createBitmap(Emulator.WIDTH, Emulator.HEIGHT, Bitmap.Config.ARGB_8888);
+            while (running) {
+                synchronized (frameLock) {
+                    while (!frameReady && running) {
+                        try {
+                            frameLock.wait(100);
+                        } catch (InterruptedException e) {
+                            return;
+                        }
+                    }
+                    if (!running) {
+                        return;
+                    }
+                    System.arraycopy(sharedPixels, 0, pixels, 0, pixels.length);
+                    frameReady = false;
+                }
+                frame.setPixels(pixels, 0, Emulator.WIDTH, 0, 0, Emulator.WIDTH, Emulator.HEIGHT);
+                gameView.drawFrame(frame);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- emulation thread
 
     private final class EmuThread extends Thread {
         volatile boolean running = true;
         volatile boolean paused;
+
+        private final int[] pixels = new int[Emulator.WIDTH * Emulator.HEIGHT];
+        private final short[] audio = new short[8192];
+        private final GameState.Raw raw = new GameState.Raw();
+        private final GameState.Tracker tracker = new GameState.Tracker();
+        private AudioTrack track;
+        private long frames;
+        private long lastRead;
 
         EmuThread() {
             super("duoscreen-emu");
@@ -407,67 +609,113 @@ public final class MainActivity extends Activity implements CompanionView.Listen
 
         @Override
         public void run() {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
             if (!Emulator.nativeOpen(romFile.getAbsolutePath(), saveFile.getAbsolutePath())) {
                 romFile.delete();
                 toast("Couldn't open that file. Restart DuoScreen and pick your .gba again.");
                 return;
             }
-            AudioTrack track = createTrack(Emulator.nativeAudioRate());
-            int[] pixels = new int[Emulator.WIDTH * Emulator.HEIGHT];
-            Bitmap frame = Bitmap.createBitmap(Emulator.WIDTH, Emulator.HEIGHT, Bitmap.Config.ARGB_8888);
-            short[] audio = new short[8192];
-            GameState.Raw raw = new GameState.Raw();
-            GameState.Tracker tracker = new GameState.Tracker();
-            long frames = 0;
-            long lastRead = 0;
+            int rate = deviceSampleRate();
+            Emulator.nativeSetOutputRate(rate);
+            track = createTrack(rate);
+
+            final double frameNs = 1e9 / GBA_FPS;
+            long timerNext = System.nanoTime();
+            boolean wasFast = false;
+            long ffStart = 0;
+            long ffFrames = 0;
+            long meterStart = System.nanoTime();
+            long meterFrames = 0;
 
             while (running) {
                 if (paused) {
                     if (track != null && track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) {
                         track.pause();
                     }
+                    wasFast = false;
                     sleepQuietly(30);
+                    timerNext = System.nanoTime();
+                    meterStart = timerNext;
+                    meterFrames = 0;
                     continue;
                 }
-                if (track != null && track.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
-                    track.play();
-                }
-                int cmd = pendingCommand;
-                if (cmd != 0) {
-                    pendingCommand = 0;
-                    runCommand(cmd);
+                int[] cmd;
+                while ((cmd = commands.poll()) != null) {
+                    runCommand(cmd[0], cmd[1]);
                 }
 
-                boolean fast = fastToggle || fastHeld || fastAxis;
-                int steps = fast ? 4 : 1;
-                long start = System.nanoTime();
-                for (int i = 0; i < steps; i++) {
-                    int keys = padKeys | stickKeys | hatKeys | macro.next();
-                    Emulator.nativeRunFrame(keys);
-                    int n = Emulator.nativeReadAudio(audio);
-                    if (!fast && track != null && n > 0) {
-                        track.write(audio, 0, n * 2, AudioTrack.WRITE_BLOCKING);
+                boolean fast = fastToggle || fastHeld;
+                if (fast) {
+                    if (track != null && track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) {
+                        track.pause();
+                        track.flush();
                     }
-                    frames++;
+                    long now = System.nanoTime();
+                    if (!wasFast || speedChanged) {
+                        speedChanged = false;
+                        ffStart = now;
+                        ffFrames = 0;
+                    }
+                    float speed = Settings.SPEEDS[settings.speedIndex];
+                    if (speed > 0) {
+                        double perNs = GBA_FPS * speed / 1e9;
+                        long target = (long) ((now - ffStart) * perNs) + 1;
+                        if (target - ffFrames > 30) {
+                            ffFrames = target - 30; // the device can't keep up: don't try to catch up
+                        }
+                        int ran = 0;
+                        while (ffFrames < target && ran < 30) {
+                            stepFrame(false);
+                            ffFrames++;
+                            ran++;
+                        }
+                        meterFrames += ran;
+                        publishFrame();
+                        long nextDue = ffStart + (long) (ffFrames / perNs);
+                        sleepUntil(nextDue);
+                    } else {
+                        long end = now + 12_000_000L;
+                        do {
+                            stepFrame(false);
+                            meterFrames++;
+                        } while (System.nanoTime() < end);
+                        publishFrame();
+                    }
+                    wasFast = true;
+                    timerNext = System.nanoTime();
+                } else {
+                    if (wasFast) {
+                        wasFast = false;
+                        timerNext = System.nanoTime();
+                    }
+                    if (track != null && track.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
+                        track.play();
+                    }
+                    stepFrame(true);
+                    meterFrames++;
+                    publishFrame();
+                    if (track == null) {
+                        // No sound output: keep time with the clock instead.
+                        timerNext += (long) frameNs;
+                        long now = System.nanoTime();
+                        if (now - timerNext > 100_000_000L) {
+                            timerNext = now;
+                        }
+                        sleepUntil(timerNext);
+                    }
                 }
-                Emulator.nativeGetFrame(pixels);
-                frame.setPixels(pixels, 0, Emulator.WIDTH, 0, 0, Emulator.WIDTH, Emulator.HEIGHT);
-                gameView.drawFrame(frame);
 
-                if (frames - lastRead >= 6) {
-                    lastRead = frames;
-                    raw.read();
-                    GameState s = GameState.parse(raw, tracker);
-                    latest = s;
+                maybeReadState();
+
+                long now = System.nanoTime();
+                if (now - meterStart >= 1_000_000_000L) {
+                    int percent = (int) Math.round(meterFrames / ((now - meterStart) / 1e9) / GBA_FPS * 100);
+                    meterStart = now;
+                    meterFrames = 0;
                     CompanionView view = companion;
                     if (view != null) {
-                        view.post(() -> view.setState(s));
+                        view.post(() -> view.setSpeedPercent(percent));
                     }
-                }
-                if (track == null) {
-                    // No audio clock: pace to ~60 fps.
-                    long spent = (System.nanoTime() - start) / 1_000_000;
-                    sleepQuietly(Math.max(0, 16 - spent));
                 }
             }
             if (track != null) {
@@ -476,12 +724,77 @@ public final class MainActivity extends Activity implements CompanionView.Listen
             Emulator.nativeClose();
         }
 
-        private void runCommand(int cmd) {
-            if (cmd == CMD_SAVE) {
-                toast(Emulator.nativeSaveState(quickState.getAbsolutePath()) ? "Saved" : "Couldn't save");
-            } else if (cmd == CMD_LOAD) {
-                toast(Emulator.nativeLoadState(quickState.getAbsolutePath()) ? "Loaded" : "Couldn't load");
+        /** Runs one game frame. With sound on, the blocking write keeps the game at real speed. */
+        private void stepFrame(boolean withSound) {
+            int keys = padKeys | stickKeys | hatKeys | macro.next();
+            Emulator.nativeRunFrame(keys);
+            frames++;
+            int n = Emulator.nativeReadAudio(audio);
+            if (withSound && track != null && n > 0) {
+                track.write(audio, 0, n * 2, AudioTrack.WRITE_BLOCKING);
             }
+        }
+
+        private void publishFrame() {
+            Emulator.nativeGetFrame(pixels);
+            synchronized (frameLock) {
+                System.arraycopy(pixels, 0, sharedPixels, 0, pixels.length);
+                frameReady = true;
+                frameLock.notifyAll();
+            }
+        }
+
+        private void maybeReadState() {
+            if (frames - lastRead < 6) {
+                return;
+            }
+            lastRead = frames;
+            raw.read();
+            GameState s = GameState.parse(raw, tracker);
+            latest = s;
+            CompanionView view = companion;
+            if (view != null) {
+                view.post(() -> view.setState(s));
+            }
+        }
+
+        private void runCommand(int cmd, int slot) {
+            File state = slotFile(slot);
+            if (cmd == CMD_SAVE) {
+                boolean ok = Emulator.nativeSaveState(state.getAbsolutePath());
+                if (ok) {
+                    Emulator.nativeGetFrame(pixels);
+                    Bitmap thumb = Bitmap.createBitmap(pixels, Emulator.WIDTH, Emulator.HEIGHT, Bitmap.Config.ARGB_8888);
+                    try (FileOutputStream out = new FileOutputStream(thumbFile(slot))) {
+                        thumb.compress(Bitmap.CompressFormat.PNG, 100, out);
+                    } catch (Exception ignored) {
+                        // The thumbnail is optional.
+                    }
+                    runOnUiThread(MainActivity.this::refreshSlots);
+                }
+                toast(ok ? "Saved to " + slotName(slot) : "Couldn't save");
+            } else if (cmd == CMD_LOAD) {
+                boolean ok = state.exists() && Emulator.nativeLoadState(state.getAbsolutePath());
+                tracker.reset();
+                lastRead = 0;
+                toast(ok ? "Loaded " + slotName(slot) : "Couldn't load " + slotName(slot));
+            }
+        }
+
+        private int deviceSampleRate() {
+            try {
+                AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
+                String r = am.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE);
+                if (r != null) {
+                    int v = Integer.parseInt(r);
+                    if (v >= 8000 && v <= 192000) {
+                        return v;
+                    }
+                }
+            } catch (RuntimeException ignored) {
+                // Fall through to the common default.
+            }
+            return 48000;
         }
 
         private AudioTrack createTrack(int rate) {
@@ -497,12 +810,24 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                                 .setSampleRate(rate)
                                 .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                                 .build())
-                        .setBufferSizeInBytes(Math.max(min, rate / 15 * 4))
+                        .setBufferSizeInBytes(Math.max(min * 2, rate / 12 * 4))
                         .setTransferMode(AudioTrack.MODE_STREAM)
                         .build();
             } catch (RuntimeException e) {
                 return null;
             }
+        }
+    }
+
+    private static void sleepUntil(long deadlineNs) {
+        long wait = deadlineNs - System.nanoTime();
+        if (wait <= 0) {
+            return;
+        }
+        try {
+            Thread.sleep(wait / 1_000_000L, (int) (wait % 1_000_000L));
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
         }
     }
 

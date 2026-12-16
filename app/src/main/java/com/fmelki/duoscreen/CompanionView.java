@@ -1,22 +1,26 @@
 package com.fmelki.duoscreen;
 
 import android.content.Context;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.graphics.Typeface;
+import android.text.format.DateFormat;
 import android.view.MotionEvent;
 import android.view.View;
 
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 
-/** The bottom screen: party status, battle tracker and touch buttons, all drawn on a canvas. */
+/** The bottom screen: party status, battle tracker, touch buttons and settings, drawn on a canvas. */
 final class CompanionView extends View {
     interface Listener {
-        void onAction(int action);
+        void onAction(int action, int arg);
     }
 
+    // Actions sent to the listener
     static final int A_PSYNERGY = 1;
     static final int A_DJINN = 2;
     static final int A_ITEMS = 3;
@@ -24,16 +28,36 @@ final class CompanionView extends View {
     static final int A_L = 5;
     static final int A_R = 6;
     static final int A_FAST = 7;
-    static final int A_SAVE = 8;
-    static final int A_LOAD = 9;
+    static final int A_QUICK_SAVE = 8;
+    static final int A_QUICK_LOAD = 9;
     static final int A_ENEMY_INFO = 10;
-    static final int A_SWAP_AB = 11;
+    static final int A_SLOT_SAVE = 20;      // arg: slot
+    static final int A_SLOT_LOAD = 21;      // arg: slot
+    static final int A_BIND = 22;           // arg: Settings action
+    static final int A_RESET_CONTROLS = 23;
+    static final int A_SPEED = 24;          // arg: speed index
+    static final int A_PAGE = 25;           // arg: page now showing
+    private static final int T_PAGE = 30;   // tab press, handled here
+
+    static final int PAGE_MAIN = 0;
+    static final int PAGE_STATES = 1;
+    static final int PAGE_CONTROLS = 2;
+    static final int PAGE_SPEED = 3;
+
+    static final int SLOTS = 6; // slot 0 is the quick-save slot
+
+    static final class Slot {
+        boolean exists;
+        long time;
+        Bitmap thumb;
+    }
 
     private static final int BG = 0xFF101317;
     private static final int CARD = 0xFF1C2129;
     private static final int CARD_DIM = 0xFF161A20;
     private static final int TEXT = 0xFFF1F3F6;
     private static final int TEXT_2 = 0xFF9AA3AF;
+    private static final int TEXT_3 = 0xFF6B7380;
     private static final int TRACK = 0xFF2A3039;
     private static final int GREEN = 0xFF3DBE7A;
     private static final int AMBER = 0xFFE3A23B;
@@ -41,25 +65,32 @@ final class CompanionView extends View {
     private static final int BLUE = 0xFF3D8BFD;
     private static final int BUTTON = 0xFF232A34;
     private static final int BUTTON_ON = 0xFF2F5D9E;
+    private static final int BUTTON_WARN = 0xFF8A4B12;
     private static final int BUTTON_PRESSED = 0xFF3A4554;
     private static final int[] ELEMENT_COLORS = {0xFFC9A227, 0xFF3D8BFD, 0xFFE5533D, 0xFFA970FF};
 
     private static final class Btn {
         final int action;
+        final int arg;
         final String label;
-        final boolean on;
+        final String sub;
+        final int style; // 0 normal, 1 on, 2 warning, 3 disabled
+
         final RectF rect = new RectF();
 
-        Btn(int action, String label, boolean on) {
+        Btn(int action, int arg, String label, String sub, int style) {
             this.action = action;
+            this.arg = arg;
             this.label = label;
-            this.on = on;
+            this.sub = sub;
+            this.style = style;
         }
     }
 
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint pixels = new Paint();
     private final RectF tmp = new RectF();
     private final List<Btn> buttons = new ArrayList<>();
     private final float dp;
@@ -68,15 +99,28 @@ final class CompanionView extends View {
     private GameState state;
     private boolean fastOn;
     private boolean enemyInfo = true;
-    private boolean swapAB;
-    private int pressed;
+    private int speedIndex = Settings.DEFAULT_SPEED;
+    private String[] keyLabels = new String[Settings.ACTION_COUNT];
+    private int listening = -1;
+    private Slot[] slots = new Slot[SLOTS];
+    private int speedPercent;
+    private int page = PAGE_MAIN;
+    private int confirmSlot = -1;
+    private long confirmUntil;
+    private Btn pressed;
 
     CompanionView(Context context) {
         super(context);
         dp = context.getResources().getDisplayMetrics().density;
         stroke.setStyle(Paint.Style.STROKE);
+        pixels.setFilterBitmap(false);
+        for (int i = 0; i < SLOTS; i++) {
+            slots[i] = new Slot();
+        }
         setKeepScreenOn(true);
     }
+
+    // ---------------------------------------------------------------- setters (UI thread)
 
     void setListener(Listener l) {
         listener = l;
@@ -87,11 +131,43 @@ final class CompanionView extends View {
         invalidate();
     }
 
-    void setToggles(boolean fast, boolean enemies, boolean swap) {
+    void setToggles(boolean fast, boolean enemies) {
         fastOn = fast;
         enemyInfo = enemies;
-        swapAB = swap;
         invalidate();
+    }
+
+    void setSpeedIndex(int index) {
+        speedIndex = index;
+        invalidate();
+    }
+
+    void setKeyLabels(String[] labels) {
+        keyLabels = labels;
+        invalidate();
+    }
+
+    void setListening(int action) {
+        listening = action;
+        invalidate();
+    }
+
+    void setSlots(Slot[] s) {
+        slots = s;
+        invalidate();
+    }
+
+    void setSpeedPercent(int percent) {
+        if (percent != speedPercent) {
+            speedPercent = percent;
+            if (page == PAGE_SPEED || fastOn) {
+                invalidate();
+            }
+        }
+    }
+
+    int page() {
+        return page;
     }
 
     // ---------------------------------------------------------------- drawing
@@ -99,54 +175,222 @@ final class CompanionView extends View {
     @Override
     protected void onDraw(Canvas c) {
         c.drawColor(BG);
+        buttons.clear();
         float w = getWidth();
         float h = getHeight();
         float pad = 10 * dp;
-        buttons.clear();
-
-        GameState s = state;
-        boolean battle = s != null && s.inBattle;
-        float buttonsTop = layoutButtons(w, h, pad, battle);
-
-        if (s == null) {
-            centerText(c, "Starting…", w / 2, buttonsTop / 2, 16, TEXT_2);
-        } else if (battle) {
-            drawBattle(c, s, pad, w - pad, pad, buttonsTop - pad);
-        } else {
-            drawField(c, s, pad, w - pad, pad, buttonsTop - pad);
+        switch (page) {
+            case PAGE_STATES:
+                drawStates(c, w, h, pad);
+                break;
+            case PAGE_CONTROLS:
+                drawControls(c, w, h, pad);
+                break;
+            case PAGE_SPEED:
+                drawSpeed(c, w, h, pad);
+                break;
+            default:
+                drawMain(c, w, h, pad);
+                break;
         }
         drawButtons(c);
     }
 
-    private float layoutButtons(float w, float h, float pad, boolean battle) {
-        List<List<Btn>> rows = new ArrayList<>();
-        if (battle) {
-            rows.add(row(new Btn(A_FAST, "Fast forward", fastOn), new Btn(A_SAVE, "Quick save", false),
-                    new Btn(A_ENEMY_INFO, enemyInfo ? "Enemy info: on" : "Enemy info: off", enemyInfo)));
-        } else {
-            rows.add(row(new Btn(A_PSYNERGY, "Psynergy", false), new Btn(A_DJINN, "Djinn", false),
-                    new Btn(A_ITEMS, "Items", false), new Btn(A_STATUS, "Status", false)));
-            rows.add(row(new Btn(A_L, "L shortcut", false), new Btn(A_R, "R shortcut", false),
-                    new Btn(A_FAST, "Fast forward", fastOn)));
-            rows.add(row(new Btn(A_SAVE, "Quick save", false), new Btn(A_LOAD, "Quick load", false),
-                    new Btn(A_ENEMY_INFO, enemyInfo ? "Enemies: on" : "Enemies: off", enemyInfo),
-                    new Btn(A_SWAP_AB, swapAB ? "A/B: swapped" : "A/B: normal", swapAB)));
+    private String fastLabel() {
+        String label = "Fast forward " + Settings.SPEED_LABELS[speedIndex];
+        if (fastOn && speedPercent > 0) {
+            label += " · " + speedPercent + "%";
         }
-        float bh = 46 * dp;
+        return label;
+    }
+
+    private void drawMain(Canvas c, float w, float h, float pad) {
+        GameState s = state;
+        boolean battle = s != null && s.inBattle;
+        List<List<Btn>> rows = new ArrayList<>();
+        Btn fast = new Btn(A_FAST, 0, fastLabel(), null, fastOn ? 1 : 0);
+        Btn settings = new Btn(T_PAGE, PAGE_STATES, "Settings", null, 0);
+        Btn enemies = new Btn(A_ENEMY_INFO, 0, enemyInfo ? "Enemies: on" : "Enemies: off", null, enemyInfo ? 1 : 0);
+        if (battle) {
+            rows.add(row(fast, new Btn(A_QUICK_SAVE, 0, "Quick save", null, 0), enemies, settings));
+        } else {
+            rows.add(row(new Btn(A_PSYNERGY, 0, "Psynergy", null, 0), new Btn(A_DJINN, 0, "Djinn", null, 0),
+                    new Btn(A_ITEMS, 0, "Items", null, 0), new Btn(A_STATUS, 0, "Status", null, 0)));
+            rows.add(row(new Btn(A_L, 0, "L shortcut", null, 0), new Btn(A_R, 0, "R shortcut", null, 0), fast));
+            rows.add(row(new Btn(A_QUICK_SAVE, 0, "Quick save", null, 0), new Btn(A_QUICK_LOAD, 0, "Quick load", null, 0),
+                    enemies, settings));
+        }
+        float top = layoutRowsFromBottom(rows, w, h, pad, 46 * dp);
+        if (s == null) {
+            centerText(c, "Starting…", w / 2, top / 2, 16, TEXT_2);
+        } else if (battle) {
+            drawBattle(c, s, pad, w - pad, pad, top - pad);
+        } else {
+            drawField(c, s, pad, w - pad, pad, top - pad);
+        }
+    }
+
+    /** Tabs across the top of the settings pages. Returns the y below them. */
+    private float drawTabs(float w, float pad) {
+        List<Btn> r = row(
+                new Btn(T_PAGE, PAGE_STATES, "Save states", null, page == PAGE_STATES ? 1 : 0),
+                new Btn(T_PAGE, PAGE_CONTROLS, "Controls", null, page == PAGE_CONTROLS ? 1 : 0),
+                new Btn(T_PAGE, PAGE_SPEED, "Speed", null, page == PAGE_SPEED ? 1 : 0),
+                new Btn(T_PAGE, PAGE_MAIN, "Back to game", null, 0));
+        layoutRow(r, pad, w - pad, pad, 42 * dp);
+        return pad + 42 * dp + 10 * dp;
+    }
+
+    private void drawStates(Canvas c, float w, float h, float pad) {
+        float top = drawTabs(w, pad);
+        int cols = 2;
+        int rows = (SLOTS + cols - 1) / cols;
+        float gap = 8 * dp;
+        float cw = (w - 2 * pad - gap) / cols;
+        float ch = (h - pad - top - (rows - 1) * gap) / rows;
+        long now = System.currentTimeMillis();
+        for (int i = 0; i < SLOTS; i++) {
+            float x = pad + (i % cols) * (cw + gap);
+            float y = top + (i / cols) * (ch + gap);
+            Slot slot = slots[i];
+            tmp.set(x, y, x + cw, y + ch);
+            fill.setColor(CARD);
+            c.drawRoundRect(tmp, 12 * dp, 12 * dp, fill);
+            float p = 8 * dp;
+
+            bold(true);
+            text.setTextSize(13 * dp);
+            text.setColor(TEXT);
+            c.drawText(i == 0 ? "Quick save" : "Slot " + i, x + p, y + p + 11 * dp, text);
+            bold(false);
+            text.setTextSize(11 * dp);
+            text.setColor(TEXT_2);
+            text.setTextAlign(Paint.Align.RIGHT);
+            c.drawText(slot.exists ? when(slot.time) : "Empty", x + cw - p, y + p + 11 * dp, text);
+            text.setTextAlign(Paint.Align.LEFT);
+
+            float bh = 36 * dp;
+            float imgTop = y + p + 18 * dp;
+            float imgBottom = y + ch - p - bh - 6 * dp;
+            float ih = imgBottom - imgTop;
+            if (ih > 20 * dp) {
+                float iw = Math.min(cw - 2 * p, ih * 1.5f);
+                ih = iw / 1.5f;
+                float ix = x + (cw - iw) / 2;
+                tmp.set(ix, imgTop, ix + iw, imgTop + ih);
+                if (slot.thumb != null) {
+                    c.drawBitmap(slot.thumb, null, tmp, pixels);
+                } else {
+                    fill.setColor(CARD_DIM);
+                    c.drawRoundRect(tmp, 6 * dp, 6 * dp, fill);
+                }
+            }
+
+            boolean confirming = confirmSlot == i && now < confirmUntil;
+            String saveLabel = confirming ? "Tap to overwrite" : "Save";
+            List<Btn> r = row(
+                    new Btn(A_SLOT_SAVE, i, saveLabel, null, confirming ? 2 : 0),
+                    new Btn(A_SLOT_LOAD, i, "Load", null, slot.exists ? 0 : 3));
+            layoutRow(r, x + p, x + cw - p, y + ch - p - bh, bh);
+        }
+    }
+
+    private void drawControls(Canvas c, float w, float h, float pad) {
+        float top = drawTabs(w, pad);
+        text.setTextSize(12 * dp);
+        text.setColor(listening >= 0 ? AMBER : TEXT_2);
+        String hint = listening >= 0
+                ? "Press the button for " + Settings.ACTION_NAMES[listening] + " (tap it again to cancel)"
+                : "Tap an action, then press the button you want for it. The left stick always moves.";
+        top = wrapText(c, hint, pad, w - pad, top + 10 * dp, 15 * dp) + 6 * dp;
+
+        float bh = 40 * dp;
+        float gap = 6 * dp;
+        int cols = 2;
+        int rows = (Settings.ACTION_COUNT + cols - 1) / cols;
+        float resetTop = h - pad - bh;
+        float rh = Math.min(50 * dp, (resetTop - gap - top - (rows - 1) * gap) / rows);
+        float cw = (w - 2 * pad - gap) / cols;
+        for (int a = 0; a < Settings.ACTION_COUNT; a++) {
+            float x = pad + (a % cols) * (cw + gap);
+            float y = top + (a / cols) * (rh + gap);
+            String key = listening == a ? "Press a button…" : keyLabels[a];
+            Btn b = new Btn(A_BIND, a, Settings.ACTION_NAMES[a], key, listening == a ? 2 : 0);
+            b.rect.set(x, y, x + cw, y + rh);
+            buttons.add(b);
+        }
+        layoutRow(row(new Btn(A_RESET_CONTROLS, 0, "Reset to defaults", null, 0)), pad, w - pad, resetTop, bh);
+    }
+
+    private void drawSpeed(Canvas c, float w, float h, float pad) {
+        float top = drawTabs(w, pad);
+        bold(true);
+        text.setTextSize(15 * dp);
+        text.setColor(TEXT);
+        c.drawText("Fast-forward speed", pad, top + 18 * dp, text);
+        bold(false);
+        top += 30 * dp;
+
+        int n = Settings.SPEEDS.length;
+        int cols = 4;
+        float gap = 6 * dp;
+        float bh = 48 * dp;
+        float cw = (w - 2 * pad - (cols - 1) * gap) / cols;
+        for (int i = 0; i < n; i++) {
+            float x = pad + (i % cols) * (cw + gap);
+            float y = top + (i / cols) * (bh + gap);
+            Btn b = new Btn(A_SPEED, i, Settings.SPEED_LABELS[i], null, i == speedIndex ? 1 : 0);
+            b.rect.set(x, y, x + cw, y + bh);
+            buttons.add(b);
+        }
+        top += ((n + cols - 1) / cols) * (bh + gap) + 14 * dp;
+
+        text.setTextSize(13 * dp);
+        text.setColor(TEXT_2);
+        String hold = keyLabels[Settings.ACT_FAST_HOLD];
+        String toggle = keyLabels[Settings.ACT_FAST_TOGGLE];
+        StringBuilder help = new StringBuilder();
+        if (hold != null && !"Not set".equals(hold)) {
+            help.append("Hold ").append(hold).append(" to fast forward. ");
+        }
+        if (toggle != null && !"Not set".equals(toggle)) {
+            help.append("Press ").append(toggle).append(" to switch it on or off. ");
+        }
+        help.append("The Fast forward button on the game screen leaves it on until you tap it again. "
+                + "You can change these buttons on the Controls tab.");
+        top = wrapText(c, help.toString(), pad, w - pad, top, 18 * dp) + 18 * dp;
+
+        bold(true);
+        text.setTextSize(15 * dp);
+        text.setColor(TEXT);
+        c.drawText("Running at " + (speedPercent > 0 ? speedPercent + "%" : "…"), pad, top, text);
+        bold(false);
+        text.setTextSize(12 * dp);
+        text.setColor(TEXT_3);
+        wrapText(c, "100% is full speed. If this reads lower while fast forward is off, tell Claude the number.",
+                pad, w - pad, top + 20 * dp, 16 * dp);
+    }
+
+    private float layoutRowsFromBottom(List<List<Btn>> rows, float w, float h, float pad, float bh) {
         float gap = 6 * dp;
         float top = h - pad - rows.size() * bh - (rows.size() - 1) * gap;
         float y = top;
         for (List<Btn> r : rows) {
-            float bw = (w - 2 * pad - (r.size() - 1) * gap) / r.size();
-            float x = pad;
-            for (Btn b : r) {
-                b.rect.set(x, y, x + bw, y + bh);
-                buttons.add(b);
-                x += bw + gap;
-            }
+            layoutRow(r, pad, w - pad, y, bh);
             y += bh + gap;
         }
         return top;
+    }
+
+    private void layoutRow(List<Btn> r, float left, float right, float y, float bh) {
+        float gap = 6 * dp;
+        float bw = (right - left - (r.size() - 1) * gap) / r.size();
+        float x = left;
+        for (Btn b : r) {
+            b.rect.set(x, y, x + bw, y + bh);
+            buttons.add(b);
+            x += bw + gap;
+        }
     }
 
     private static List<Btn> row(Btn... b) {
@@ -158,22 +402,76 @@ final class CompanionView extends View {
     }
 
     private void drawButtons(Canvas c) {
-        text.setTypeface(Typeface.DEFAULT);
         for (Btn b : buttons) {
-            fill.setColor(b.action == pressed ? BUTTON_PRESSED : (b.on ? BUTTON_ON : BUTTON));
-            c.drawRoundRect(b.rect, 10 * dp, 10 * dp, fill);
-            float size = 14;
-            text.setTextSize(size * dp);
-            while (text.measureText(b.label) > b.rect.width() - 8 * dp && size > 9) {
-                size -= 1;
-                text.setTextSize(size * dp);
+            int color;
+            switch (b.style) {
+                case 1: color = BUTTON_ON; break;
+                case 2: color = BUTTON_WARN; break;
+                case 3: color = CARD_DIM; break;
+                default: color = BUTTON; break;
             }
-            text.setColor(TEXT);
-            text.setTextAlign(Paint.Align.CENTER);
-            c.drawText(b.label, b.rect.centerX(), b.rect.centerY() + size * dp * 0.35f, text);
+            if (b == pressed && b.style != 3) {
+                color = BUTTON_PRESSED;
+            }
+            fill.setColor(color);
+            c.drawRoundRect(b.rect, 10 * dp, 10 * dp, fill);
+            int textColor = b.style == 3 ? TEXT_3 : TEXT;
+            if (b.sub == null) {
+                float size = fitText(b.label, 14, b.rect.width() - 10 * dp);
+                text.setColor(textColor);
+                text.setTextAlign(Paint.Align.CENTER);
+                c.drawText(b.label, b.rect.centerX(), b.rect.centerY() + size * dp * 0.35f, text);
+                text.setTextAlign(Paint.Align.LEFT);
+            } else {
+                float inner = b.rect.width() - 16 * dp;
+                fitText(b.label, 13, inner);
+                text.setColor(textColor);
+                c.drawText(b.label, b.rect.left + 8 * dp, b.rect.centerY() - 2 * dp, text);
+                float subSize = fitText(b.sub, 12, inner);
+                text.setColor(b.style == 2 ? TEXT : TEXT_2);
+                c.drawText(b.sub, b.rect.left + 8 * dp, b.rect.centerY() + subSize * dp + 1 * dp, text);
+            }
         }
         text.setTextAlign(Paint.Align.LEFT);
     }
+
+    /** Sets the text size so s fits in width; returns the size in dp. */
+    private float fitText(String s, float sizeDp, float width) {
+        float size = sizeDp;
+        text.setTextSize(size * dp);
+        while (text.measureText(s) > width && size > 9) {
+            size -= 1;
+            text.setTextSize(size * dp);
+        }
+        return size;
+    }
+
+    /** Draws wrapped text; returns the baseline y of the last line. */
+    private float wrapText(Canvas c, String s, float left, float right, float y, float lineHeight) {
+        String[] words = s.split(" ");
+        StringBuilder line = new StringBuilder();
+        for (String word : words) {
+            String trial = line.length() == 0 ? word : line + " " + word;
+            if (text.measureText(trial) > right - left && line.length() > 0) {
+                c.drawText(line.toString(), left, y, text);
+                y += lineHeight;
+                line = new StringBuilder(word);
+            } else {
+                line = new StringBuilder(trial);
+            }
+        }
+        if (line.length() > 0) {
+            c.drawText(line.toString(), left, y, text);
+        }
+        return y;
+    }
+
+    private String when(long time) {
+        Date d = new Date(time);
+        return DateFormat.format("MMM d", d) + " " + DateFormat.getTimeFormat(getContext()).format(d);
+    }
+
+    // ---------------------------------------------------------------- field and battle
 
     private void drawField(Canvas c, GameState s, float left, float right, float top, float bottom) {
         List<GameState.Fighter> party = s.party;
@@ -223,7 +521,6 @@ final class CompanionView extends View {
         bar(c, x + p, by, w - 2 * p, 7 * dp, f.pp, f.maxPp, BLUE);
         small(c, "PP", f.pp + "/" + f.maxPp, x + p, x + w - p, by + 7 * dp + line * 0.75f);
 
-        // Djinn: a dot per element with the number set (and standby in brackets)
         float dy = by + 7 * dp + line * 1.7f;
         if (dy < y + h - 4 * dp) {
             float slot = (w - 2 * p) / 4;
@@ -243,7 +540,6 @@ final class CompanionView extends View {
     }
 
     private void drawBattle(Canvas c, GameState s, float left, float right, float top, float bottom) {
-        // Header
         bold(true);
         text.setTextSize(14 * dp);
         text.setColor(TEXT_2);
@@ -263,8 +559,6 @@ final class CompanionView extends View {
 
         float y = top + 28 * dp;
         float gap = 6 * dp;
-
-        // Party (compact, two columns)
         int cols = 2;
         float cw = (right - left - gap) / cols;
         float ph = 58 * dp;
@@ -286,7 +580,6 @@ final class CompanionView extends View {
         }
         float eh = Math.min(70 * dp, (bottom - y - (n - 1) * gap) / n);
         if (eh < 40 * dp) {
-            // Not enough room for one per row: use two columns.
             int rows = (n + 1) / 2;
             eh = Math.min(70 * dp, (bottom - y - (rows - 1) * gap) / rows);
             for (int i = 0; i < n; i++) {
@@ -427,16 +720,16 @@ final class CompanionView extends View {
                 invalidate();
                 return true;
             case MotionEvent.ACTION_UP:
-                int a = hit(x, y);
-                if (a != 0 && a == pressed && listener != null) {
+                Btn b = hit(x, y);
+                if (b != null && pressed != null && b.action == pressed.action && b.arg == pressed.arg) {
                     performClick();
-                    listener.onAction(a);
+                    handle(b);
                 }
-                pressed = 0;
+                pressed = null;
                 invalidate();
                 return true;
             case MotionEvent.ACTION_CANCEL:
-                pressed = 0;
+                pressed = null;
                 invalidate();
                 return true;
             default:
@@ -449,12 +742,40 @@ final class CompanionView extends View {
         return super.performClick();
     }
 
-    private int hit(float x, float y) {
-        for (Btn b : buttons) {
-            if (b.rect.contains(x, y)) {
-                return b.action;
+    private void handle(Btn b) {
+        if (b.style == 3) {
+            return;
+        }
+        if (b.action == T_PAGE) {
+            page = b.arg;
+            confirmSlot = -1;
+            invalidate();
+            if (listener != null) {
+                listener.onAction(A_PAGE, page);
+            }
+            return;
+        }
+        if (b.action == A_SLOT_SAVE && slots[b.arg].exists) {
+            long now = System.currentTimeMillis();
+            if (confirmSlot != b.arg || now >= confirmUntil) {
+                confirmSlot = b.arg;
+                confirmUntil = now + 2500;
+                postDelayed(this::invalidate, 2600);
+                return;
             }
         }
-        return 0;
+        confirmSlot = -1;
+        if (listener != null) {
+            listener.onAction(b.action, b.arg);
+        }
+    }
+
+    private Btn hit(float x, float y) {
+        for (Btn b : buttons) {
+            if (b.rect.contains(x, y)) {
+                return b;
+            }
+        }
+        return null;
     }
 }

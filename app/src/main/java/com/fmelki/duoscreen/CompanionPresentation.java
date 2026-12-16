@@ -36,4 +36,11 @@ final class CompanionPresentation extends Presentation {
     public boolean dispatchGenericMotionEvent(MotionEvent event) {
         return activity.handleMotion(event) || super.dispatchGenericMotionEvent(event);
     }
+
+    // Back on the bottom screen should behave like back on the game screen, not close the panel.
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        activity.onBackPressed();
+    }
 }

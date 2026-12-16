@@ -64,6 +64,13 @@ JNIEXPORT jint JNICALL FN(nativeAudioRate)(JNIEnv* env, jclass cls) {
 	return g_duo ? (jint) duo_audio_rate(g_duo) : 32768;
 }
 
+JNIEXPORT void JNICALL FN(nativeSetOutputRate)(JNIEnv* env, jclass cls, jint rate) {
+	(void) env; (void) cls;
+	if (g_duo && rate > 0) {
+		duo_set_output_rate(g_duo, (unsigned) rate);
+	}
+}
+
 // Fills the array with interleaved stereo samples. Returns the number of stereo frames.
 JNIEXPORT jint JNICALL FN(nativeReadAudio)(JNIEnv* env, jclass cls, jshortArray out) {
 	(void) cls;
