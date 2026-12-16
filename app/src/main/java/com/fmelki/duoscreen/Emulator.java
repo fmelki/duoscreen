@@ -32,6 +32,15 @@ final class Emulator {
     static native void nativeSetOutputRate(int rate);
     static native int nativeReadAudio(short[] interleavedStereo);
     static native void nativeReadMem(int address, byte[] out, int length);
+    /** Writes the current battery save (raw, same format as RetroArch's .srm). */
+    static native boolean nativeExportSave(String path);
+
+    // Link cable to a second game (Golden Sun 1 for the clear-data transfer)
+    static native boolean nativeLinkOpen(String romPath, String savePath, boolean peerFirst);
+    static native void nativeLinkClose();
+    static native void nativeLinkSetKeys(int keys);
+    static native boolean nativeGetLinkFrame(int[] argb);
+
     static native boolean nativeSaveState(String path);
     static native boolean nativeLoadState(String path);
 }

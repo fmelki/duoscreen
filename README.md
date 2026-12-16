@@ -6,7 +6,8 @@ The game runs on the top screen; the bottom screen shows a live companion panel:
 - **Field:** party HP, PP, level and Djinn, plus touch buttons for the Psynergy, Djinn, Items and Status menus, L/R shortcuts, fast forward and quick save/load.
 - **Battle:** every fighter's agility and place in the turn order (predicted from agility while you pick commands, locked in once the round starts), enemy HP and elemental weakness. Enemy info can be switched off.
 - **Screens:** swap the game and panel between the top and bottom screens, or turn the panel off to use another app on the bottom screen while you play (L3 toggles the panel, R3 swaps, Back also brings the panel back).
-- **Settings (bottom screen):** six save-state slots with a picture of where you saved, importing a battery save (.sav/.srm) from another emulator, per-button control mapping with turbo, and fast forward at 1.5×, 2×, 3×, 4×, 6×, 8× or as fast as the device can go, with a live speed readout.
+- **Golden Sun 1 clear-data transfer:** runs your Golden Sun 1 on the other screen, joined to The Lost Age by a virtual link cable, so you can use the games' own cable transfer instead of typing a password.
+- **Settings (bottom screen):** six save-state slots with a picture of where you saved, importing and exporting battery saves (.sav/.srm, the same format RetroArch uses), per-button control mapping with turbo, and fast forward at 1.5×, 2×, 3×, 4×, 6×, 8× or as fast as the device can go, with a live speed readout.
 
 The memory map is tuned for Golden Sun: The Lost Age (US) and hacks built on it.
 Emulation uses the open-source [mGBA](https://github.com/mgba-emu/mgba) core, fetched at build time.

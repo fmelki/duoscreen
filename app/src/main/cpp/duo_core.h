@@ -54,6 +54,17 @@ void duo_write8(DuoCore*, uint32_t addr, uint8_t value);
 // Writes 32 bits anywhere, including patching the in-memory ROM copy (testing only).
 void duo_patch32(DuoCore*, uint32_t addr, uint32_t value);
 
+// Link cable: runs a second game (e.g. Golden Sun 1) joined to this one by an emulated cable.
+// Both games advance inside duo_run_frame. peerFirst swaps which end of the cable each game holds.
+bool duo_link_open(DuoCore*, const char* romPath, const char* savePath, bool peerFirst);
+void duo_link_close(DuoCore*);
+bool duo_link_active(DuoCore*);
+void duo_link_set_keys(DuoCore*, uint32_t keys);
+const uint32_t* duo_link_framebuffer(DuoCore*);
+
+// Writes the game's current battery save (the same raw format as RetroArch's .srm).
+bool duo_export_save(DuoCore*, const char* path);
+
 // Save states to/from files. Returns true on success.
 bool duo_save_state(DuoCore*, const char* path);
 bool duo_load_state(DuoCore*, const char* path);

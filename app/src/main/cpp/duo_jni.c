@@ -101,6 +101,66 @@ JNIEXPORT void JNICALL FN(nativeReadMem)(JNIEnv* env, jclass cls, jint addr, jby
 	free(tmp);
 }
 
+JNIEXPORT jboolean JNICALL FN(nativeExportSave)(JNIEnv* env, jclass cls, jstring path) {
+	(void) cls;
+	if (!g_duo) {
+		return JNI_FALSE;
+	}
+	const char* p = (*env)->GetStringUTFChars(env, path, NULL);
+	bool ok = duo_export_save(g_duo, p);
+	(*env)->ReleaseStringUTFChars(env, path, p);
+	return ok;
+}
+
+JNIEXPORT jboolean JNICALL FN(nativeLinkOpen)(JNIEnv* env, jclass cls, jstring rom, jstring save, jboolean peerFirst) {
+	(void) cls;
+	if (!g_duo) {
+		return JNI_FALSE;
+	}
+	const char* romPath = (*env)->GetStringUTFChars(env, rom, NULL);
+	const char* savePath = (*env)->GetStringUTFChars(env, save, NULL);
+	bool ok = duo_link_open(g_duo, romPath, savePath, peerFirst);
+	(*env)->ReleaseStringUTFChars(env, rom, romPath);
+	(*env)->ReleaseStringUTFChars(env, save, savePath);
+	return ok;
+}
+
+JNIEXPORT void JNICALL FN(nativeLinkClose)(JNIEnv* env, jclass cls) {
+	(void) env; (void) cls;
+	if (g_duo) {
+		duo_link_close(g_duo);
+	}
+}
+
+JNIEXPORT void JNICALL FN(nativeLinkSetKeys)(JNIEnv* env, jclass cls, jint keys) {
+	(void) env; (void) cls;
+	if (g_duo) {
+		duo_link_set_keys(g_duo, (uint32_t) keys);
+	}
+}
+
+// Copies the linked game's frame as ARGB_8888. Returns false when no game is linked.
+JNIEXPORT jboolean JNICALL FN(nativeGetLinkFrame)(JNIEnv* env, jclass cls, jintArray out) {
+	(void) cls;
+	if (!g_duo) {
+		return JNI_FALSE;
+	}
+	const uint32_t* src = duo_link_framebuffer(g_duo);
+	if (!src) {
+		return JNI_FALSE;
+	}
+	jint* dst = (*env)->GetPrimitiveArrayCritical(env, out, NULL);
+	if (!dst) {
+		return JNI_FALSE;
+	}
+	for (int i = 0; i < DUO_WIDTH * DUO_HEIGHT; ++i) {
+		uint32_t c = src[i];
+		dst[i] = (jint) (0xFF000000u | ((c & 0xFFu) << 16) | (c & 0xFF00u) | ((c >> 16) & 0xFFu));
+	}
+	(*env)->ReleasePrimitiveArrayCritical(env, out, dst, 0);
+	return JNI_TRUE;
+}
+
 JNIEXPORT jboolean JNICALL FN(nativeSaveState)(JNIEnv* env, jclass cls, jstring path) {
 	(void) cls;
 	if (!g_duo) {

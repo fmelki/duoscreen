@@ -43,6 +43,8 @@ final class CompanionView extends View {
     static final int A_SWAP = 29;
     static final int A_PANEL_OFF = 30;
     static final int A_IMPORT_SAVE = 31;
+    static final int A_EXPORT_SAVE = 32;
+    static final int A_TRANSFER = 33;
     static final int NO_BUTTON = Integer.MIN_VALUE;
     private static final int T_PAGE = 30;   // tab press, handled here
 
@@ -281,9 +283,13 @@ final class CompanionView extends View {
     private void drawStates(Canvas c, float w, float h, float pad) {
         float top = drawTabs(w, pad);
         float importH = 40 * dp;
-        float importTop = h - pad - importH;
-        layoutRow(row(new Btn(A_IMPORT_SAVE, 0, "Import a game save file (.sav or .srm)", null, 0)),
-                pad, w - pad, importTop, importH);
+        float rowGap = 6 * dp;
+        float transferTop = h - pad - importH;
+        float importTop = transferTop - rowGap - importH;
+        layoutRow(row(new Btn(A_IMPORT_SAVE, 0, "Import save (.sav/.srm)", null, 0),
+                new Btn(A_EXPORT_SAVE, 0, "Export save (.srm)", null, 0)), pad, w - pad, importTop, importH);
+        layoutRow(row(new Btn(A_TRANSFER, 0, "Transfer clear data from Golden Sun 1", null, 0)),
+                pad, w - pad, transferTop, importH);
         int cols = 2;
         int rows = (SLOTS + cols - 1) / cols;
         float gap = 8 * dp;

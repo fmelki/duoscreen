@@ -35,7 +35,13 @@ public final class MainActivity extends Activity implements CompanionView.Listen
 
     private static final int REQ_ROM = 41;
     private static final int REQ_SAVE = 42;
+    private static final int REQ_GS1_ROM = 43;
+    private static final int REQ_GS1_SAVE = 44;
+    private static final int REQ_EXPORT = 45;
     private static final int CMD_IMPORT = 3;
+    private static final int CMD_LINK_OPEN = 4;
+    private static final int CMD_LINK_CLOSE = 5;
+    private static final int CMD_EXPORT = 6;
     private static final int CMD_SAVE = 1;
     private static final int CMD_LOAD = 2;
     private static final double GBA_FPS = 59.7275;
@@ -46,6 +52,16 @@ public final class MainActivity extends Activity implements CompanionView.Listen
 
     private volatile GameView gameView;
     private Display secondDisplay;
+
+    // Clear-data transfer: a second game linked by a virtual cable
+    private volatile boolean linkMode;
+    private volatile boolean controlPeer;
+    private volatile boolean peerFirst;
+    private volatile GameView peerView;
+    private TransferScreen transferScreen;
+    private File gs1Rom;
+    private File gs1Save;
+    private volatile Uri pendingExport;
     private CompanionView companion;
     private CompanionPresentation presentation;
     private EmuThread emu;
@@ -56,7 +72,9 @@ public final class MainActivity extends Activity implements CompanionView.Listen
     // Shared frame between the emulation and drawing threads
     private final Object frameLock = new Object();
     private final int[] sharedPixels = new int[Emulator.WIDTH * Emulator.HEIGHT];
+    private final int[] sharedPeerPixels = new int[Emulator.WIDTH * Emulator.HEIGHT];
     private boolean frameReady;
+    private boolean peerReady;
 
     private volatile int padKeys;
     private volatile int turboKeys;
@@ -85,6 +103,8 @@ public final class MainActivity extends Activity implements CompanionView.Listen
 
         romFile = new File(getFilesDir(), "game.gba");
         saveFile = new File(getFilesDir(), "game.sav");
+        gs1Rom = new File(getFilesDir(), "gs1.gba");
+        gs1Save = new File(getFilesDir(), "gs1.sav");
 
         if (romFile.exists()) {
             startGame();
@@ -100,6 +120,31 @@ public final class MainActivity extends Activity implements CompanionView.Listen
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_GS1_ROM) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null && copyTo(data.getData(), gs1Rom)) {
+                Toast.makeText(this, "Now choose Golden Sun 1's save file with your clear data (.srm or .sav)",
+                        Toast.LENGTH_LONG).show();
+                pickFile(REQ_GS1_SAVE);
+            }
+            return;
+        }
+        if (requestCode == REQ_GS1_SAVE) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null && copyTo(data.getData(), gs1Save)
+                    && gs1Save.length() > 0 && gs1Save.length() <= 512 * 1024) {
+                peerFirst = false;
+                commands.add(new int[] {CMD_LINK_OPEN, 0});
+            } else if (resultCode == RESULT_OK) {
+                toast("That doesn't look like a GBA save file");
+            }
+            return;
+        }
+        if (requestCode == REQ_EXPORT) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                pendingExport = data.getData();
+                commands.add(new int[] {CMD_EXPORT, 0});
+            }
+            return;
+        }
         if (requestCode == REQ_SAVE) {
             if (resultCode == RESULT_OK && data != null && data.getData() != null) {
                 File staged = new File(getCacheDir(), "import.sav");
@@ -124,7 +169,34 @@ public final class MainActivity extends Activity implements CompanionView.Listen
     }
 
     private boolean copyRom(Uri uri) {
+        // Remember the file's name so exported saves can match it (RetroArch pairs saves by name).
+        try (android.database.Cursor c = getContentResolver().query(uri,
+                new String[] {android.provider.OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                getSharedPreferences("duoscreen", MODE_PRIVATE).edit().putString("romName", c.getString(0)).apply();
+            }
+        } catch (RuntimeException ignored) {
+            // The name is only a convenience.
+        }
         return copyTo(uri, romFile);
+    }
+
+    private void pickFile(int request) {
+        Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        pick.addCategory(Intent.CATEGORY_OPENABLE);
+        pick.setType("*/*");
+        startActivityForResult(pick, request);
+    }
+
+    private void exportSave() {
+        String name = getSharedPreferences("duoscreen", MODE_PRIVATE).getString("romName", "DuoScreen.gba");
+        int dot = name.lastIndexOf('.');
+        String base = dot > 0 ? name.substring(0, dot) : name;
+        Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("application/octet-stream");
+        i.putExtra(Intent.EXTRA_TITLE, base + ".srm");
+        startActivityForResult(i, REQ_EXPORT);
     }
 
     private boolean copyTo(Uri uri, File dest) {
@@ -157,6 +229,12 @@ public final class MainActivity extends Activity implements CompanionView.Listen
 
     /** Puts the game and the panel on the right screens. UI thread. */
     private void applyScreens(int mode, boolean announce) {
+        if (linkMode) {
+            if (announce) {
+                toast("Finish the Golden Sun 1 transfer first");
+            }
+            return;
+        }
         releaseAll();
         if (presentation != null) {
             presentation.dismiss();
@@ -182,7 +260,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                 setContentView(panel);
                 attachCompanion(panel);
                 try {
-                    presentation = new CompanionPresentation(this, secondDisplay, true);
+                    presentation = new CompanionPresentation(this, secondDisplay, CompanionPresentation.KIND_GAME);
                     presentation.show();
                 } catch (RuntimeException e) {
                     presentation = null;
@@ -256,7 +334,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
 
     private boolean showPanelOnSecondDisplay() {
         try {
-            presentation = new CompanionPresentation(this, secondDisplay, false);
+            presentation = new CompanionPresentation(this, secondDisplay, CompanionPresentation.KIND_PANEL);
             presentation.show();
             return true;
         } catch (RuntimeException e) {
@@ -275,6 +353,88 @@ public final class MainActivity extends Activity implements CompanionView.Listen
 
     void attachGameView(GameView view) {
         gameView = view;
+    }
+
+    // ---------------------------------------------------------------- clear-data transfer
+
+    void attachTransferScreen(TransferScreen screen) {
+        transferScreen = screen;
+        peerView = screen.game;
+        screen.setControllingPeer(controlPeer);
+    }
+
+    /** Game on the main screen, linked first game on the other. UI thread. */
+    private void showTransferScreens() {
+        releaseAll();
+        if (presentation != null) {
+            presentation.dismiss();
+            presentation = null;
+        }
+        CompanionActivity other = CompanionActivity.current;
+        if (other != null) {
+            other.finish();
+        }
+        companion = null;
+        controlPeer = false;
+
+        GameView main = new GameView(this);
+        main.setOnTouchListener((v, e) -> {
+            if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                setControlPeer(false);
+            }
+            return true;
+        });
+        boolean placed = false;
+        if (secondDisplay != null) {
+            setContentView(main);
+            attachGameView(main);
+            try {
+                presentation = new CompanionPresentation(this, secondDisplay, CompanionPresentation.KIND_TRANSFER);
+                presentation.show();
+                placed = true;
+            } catch (RuntimeException e) {
+                presentation = null;
+            }
+        }
+        if (!placed) {
+            LinearLayout root = new LinearLayout(this);
+            root.setOrientation(LinearLayout.HORIZONTAL);
+            TransferScreen screen = new TransferScreen(this, this);
+            root.addView(main, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
+            root.addView(screen, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
+            setContentView(root);
+            attachGameView(main);
+            attachTransferScreen(screen);
+        }
+    }
+
+    void setControlPeer(boolean peer) {
+        if (!linkMode || controlPeer == peer) {
+            return;
+        }
+        releaseAll();
+        controlPeer = peer;
+        TransferScreen screen = transferScreen;
+        if (screen != null) {
+            screen.setControllingPeer(peer);
+        }
+    }
+
+    void flipTransferCable() {
+        peerFirst = !peerFirst;
+        commands.add(new int[] {CMD_LINK_OPEN, 0});
+        toast("Cable flipped. Golden Sun 1 restarted: open Send again.");
+    }
+
+    void endTransfer() {
+        commands.add(new int[] {CMD_LINK_CLOSE, 0});
+    }
+
+    private void leaveTransferScreens() {
+        transferScreen = null;
+        peerView = null;
+        controlPeer = false;
+        applyScreens(settings.screens, false);
     }
 
     void attachCompanion(CompanionView view) {
@@ -381,7 +541,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
     @Override
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
-        if (settings != null && settings.screens == Settings.SCREENS_PANEL_OFF && secondDisplay != null) {
+        if (!linkMode && settings != null && settings.screens == Settings.SCREENS_PANEL_OFF && secondDisplay != null) {
             applyScreens(Settings.SCREENS_NORMAL, false);
             return;
         }
@@ -492,7 +652,11 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                     refreshCompanion();
                     break;
                 case Settings.F_QUICK_SAVE:
-                    commands.add(new int[] {CMD_SAVE, 0});
+                    if (linkMode) {
+                        toast("Finish the Golden Sun 1 transfer first");
+                    } else {
+                        commands.add(new int[] {CMD_SAVE, 0});
+                    }
                     break;
                 case Settings.F_QUICK_LOAD:
                     quickLoad();
@@ -615,16 +779,26 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                 fastToggle = !fastToggle;
                 break;
             case CompanionView.A_QUICK_SAVE:
-                commands.add(new int[] {CMD_SAVE, 0});
+                if (linkMode) {
+                    toast("Finish the Golden Sun 1 transfer first");
+                } else {
+                    commands.add(new int[] {CMD_SAVE, 0});
+                }
                 break;
             case CompanionView.A_QUICK_LOAD:
                 quickLoad();
                 break;
             case CompanionView.A_SLOT_SAVE:
-                commands.add(new int[] {CMD_SAVE, arg});
+                if (linkMode) {
+                    toast("Finish the Golden Sun 1 transfer first");
+                } else {
+                    commands.add(new int[] {CMD_SAVE, arg});
+                }
                 break;
             case CompanionView.A_SLOT_LOAD:
-                if (slotFile(arg).exists()) {
+                if (linkMode) {
+                    toast("Finish the Golden Sun 1 transfer first");
+                } else if (slotFile(arg).exists()) {
                     commands.add(new int[] {CMD_LOAD, arg});
                 }
                 break;
@@ -652,13 +826,16 @@ public final class MainActivity extends Activity implements CompanionView.Listen
             case CompanionView.A_PANEL_OFF:
                 applyScreens(Settings.SCREENS_PANEL_OFF, true);
                 return;
-            case CompanionView.A_IMPORT_SAVE: {
-                Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-                pick.addCategory(Intent.CATEGORY_OPENABLE);
-                pick.setType("*/*");
-                startActivityForResult(pick, REQ_SAVE);
+            case CompanionView.A_IMPORT_SAVE:
+                pickFile(REQ_SAVE);
                 break;
-            }
+            case CompanionView.A_EXPORT_SAVE:
+                exportSave();
+                break;
+            case CompanionView.A_TRANSFER:
+                Toast.makeText(this, "Choose your Golden Sun 1 .gba file", Toast.LENGTH_LONG).show();
+                pickFile(REQ_GS1_ROM);
+                break;
             case CompanionView.A_RESET_CONTROLS:
                 selectedButton = CompanionView.NO_BUTTON;
                 settings.resetControls();
@@ -714,7 +891,9 @@ public final class MainActivity extends Activity implements CompanionView.Listen
     }
 
     private void quickLoad() {
-        if (slotFile(0).exists()) {
+        if (linkMode) {
+            toast("Finish the Golden Sun 1 transfer first");
+        } else if (slotFile(0).exists()) {
             commands.add(new int[] {CMD_LOAD, 0});
         } else {
             toast("No quick save yet");
@@ -759,10 +938,14 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         public void run() {
             Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY);
             int[] pixels = new int[Emulator.WIDTH * Emulator.HEIGHT];
+            int[] peerPixels = new int[Emulator.WIDTH * Emulator.HEIGHT];
             Bitmap frame = Bitmap.createBitmap(Emulator.WIDTH, Emulator.HEIGHT, Bitmap.Config.ARGB_8888);
+            Bitmap peerFrame = Bitmap.createBitmap(Emulator.WIDTH, Emulator.HEIGHT, Bitmap.Config.ARGB_8888);
             while (running) {
+                boolean gotMain;
+                boolean gotPeer;
                 synchronized (frameLock) {
-                    while (!frameReady && running) {
+                    while (!frameReady && !peerReady && running) {
                         try {
                             frameLock.wait(100);
                         } catch (InterruptedException e) {
@@ -772,13 +955,30 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                     if (!running) {
                         return;
                     }
-                    System.arraycopy(sharedPixels, 0, pixels, 0, pixels.length);
+                    gotMain = frameReady;
+                    gotPeer = peerReady;
+                    if (gotMain) {
+                        System.arraycopy(sharedPixels, 0, pixels, 0, pixels.length);
+                    }
+                    if (gotPeer) {
+                        System.arraycopy(sharedPeerPixels, 0, peerPixels, 0, peerPixels.length);
+                    }
                     frameReady = false;
+                    peerReady = false;
                 }
-                frame.setPixels(pixels, 0, Emulator.WIDTH, 0, 0, Emulator.WIDTH, Emulator.HEIGHT);
-                GameView view = gameView;
-                if (view != null) {
-                    view.drawFrame(frame);
+                if (gotMain) {
+                    frame.setPixels(pixels, 0, Emulator.WIDTH, 0, 0, Emulator.WIDTH, Emulator.HEIGHT);
+                    GameView view = gameView;
+                    if (view != null) {
+                        view.drawFrame(frame);
+                    }
+                }
+                if (gotPeer) {
+                    peerFrame.setPixels(peerPixels, 0, Emulator.WIDTH, 0, 0, Emulator.WIDTH, Emulator.HEIGHT);
+                    GameView view = peerView;
+                    if (view != null) {
+                        view.drawFrame(peerFrame);
+                    }
                 }
             }
         }
@@ -791,6 +991,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         volatile boolean paused;
 
         private final int[] pixels = new int[Emulator.WIDTH * Emulator.HEIGHT];
+        private final int[] peerPixels = new int[Emulator.WIDTH * Emulator.HEIGHT];
         private final short[] audio = new short[8192];
         private final GameState.Raw raw = new GameState.Raw();
         private final GameState.Tracker tracker = new GameState.Tracker();
@@ -933,7 +1134,15 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         private void stepFrame(boolean withSound) {
             int period = Settings.TURBO_PERIODS[settings.turboIndex];
             boolean turboOn = (frames % period) < period / 2;
-            int keys = padKeys | (turboOn ? turboKeys : 0) | macro.next();
+            int pad = padKeys | (turboOn ? turboKeys : 0);
+            int keys;
+            if (linkMode) {
+                boolean peer = controlPeer;
+                Emulator.nativeLinkSetKeys(peer ? pad : 0);
+                keys = (peer ? 0 : pad) | macro.next();
+            } else {
+                keys = pad | macro.next();
+            }
             Emulator.nativeRunFrame(keys);
             frames++;
             int n = Emulator.nativeReadAudio(audio);
@@ -944,9 +1153,14 @@ public final class MainActivity extends Activity implements CompanionView.Listen
 
         private void publishFrame() {
             Emulator.nativeGetFrame(pixels);
+            boolean peer = linkMode && Emulator.nativeGetLinkFrame(peerPixels);
             synchronized (frameLock) {
                 System.arraycopy(pixels, 0, sharedPixels, 0, pixels.length);
                 frameReady = true;
+                if (peer) {
+                    System.arraycopy(peerPixels, 0, sharedPeerPixels, 0, peerPixels.length);
+                    peerReady = true;
+                }
                 frameLock.notifyAll();
             }
         }
@@ -981,13 +1195,60 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                 }
                 toast(ok ? "Saved to " + slotName(slot) : "Couldn't save");
             } else if (cmd == CMD_IMPORT) {
-                importSave();
+                if (linkMode) {
+                    toast("Finish the Golden Sun 1 transfer first");
+                } else {
+                    importSave();
+                }
+            } else if (cmd == CMD_LINK_OPEN) {
+                boolean ok = gs1Rom.exists() && gs1Save.exists() && Emulator.nativeLinkOpen(
+                        gs1Rom.getAbsolutePath(), gs1Save.getAbsolutePath(), peerFirst);
+                boolean wasLinked = linkMode;
+                linkMode = ok;
+                if (ok && !wasLinked) {
+                    runOnUiThread(MainActivity.this::showTransferScreens);
+                } else if (!ok) {
+                    toast("Couldn't start Golden Sun 1 from that file");
+                    if (wasLinked) {
+                        runOnUiThread(MainActivity.this::leaveTransferScreens);
+                    }
+                }
+            } else if (cmd == CMD_LINK_CLOSE) {
+                Emulator.nativeLinkClose();
+                linkMode = false;
+                runOnUiThread(MainActivity.this::leaveTransferScreens);
+                toast("Golden Sun 1 closed");
+            } else if (cmd == CMD_EXPORT) {
+                exportTo(pendingExport);
             } else if (cmd == CMD_LOAD) {
                 boolean ok = state.exists() && Emulator.nativeLoadState(state.getAbsolutePath());
                 tracker.reset();
                 lastRead = 0;
                 toast(ok ? "Loaded " + slotName(slot) : "Couldn't load " + slotName(slot));
             }
+        }
+
+        private void exportTo(Uri uri) {
+            if (uri == null) {
+                return;
+            }
+            File tmp = new File(getCacheDir(), "export.srm");
+            boolean ok = Emulator.nativeExportSave(tmp.getAbsolutePath());
+            if (ok) {
+                try (InputStream in = new java.io.FileInputStream(tmp);
+                     OutputStream out = getContentResolver().openOutputStream(uri, "w")) {
+                    byte[] buf = new byte[1 << 16];
+                    int n;
+                    while (out != null && (n = in.read(buf)) > 0) {
+                        out.write(buf, 0, n);
+                    }
+                    ok = out != null;
+                } catch (Exception e) {
+                    ok = false;
+                }
+            }
+            tmp.delete();
+            toast(ok ? "Save exported" : "Couldn't export the save. Save in the game first.");
         }
 
         /** Swaps in an imported battery save: close the game, replace the save, start again. */

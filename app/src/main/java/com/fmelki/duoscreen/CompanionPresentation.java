@@ -7,22 +7,30 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.WindowManager;
 
-/** Shows either the companion panel or the game itself on the second (bottom) display. */
+/** Shows the companion panel, the game itself, or the transfer screen on the second display. */
 final class CompanionPresentation extends Presentation {
-    private final MainActivity activity;
-    private final boolean showsGame;
+    static final int KIND_PANEL = 0;
+    static final int KIND_GAME = 1;
+    static final int KIND_TRANSFER = 2;
 
-    CompanionPresentation(MainActivity activity, Display display, boolean showsGame) {
+    private final MainActivity activity;
+    private final int kind;
+
+    CompanionPresentation(MainActivity activity, Display display, int kind) {
         super(activity, display);
         this.activity = activity;
-        this.showsGame = showsGame;
+        this.kind = kind;
     }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        if (showsGame) {
+        if (kind == KIND_TRANSFER) {
+            TransferScreen screen = new TransferScreen(getContext(), activity);
+            setContentView(screen);
+            activity.attachTransferScreen(screen);
+        } else if (kind == KIND_GAME) {
             GameView view = new GameView(getContext());
             setContentView(view);
             activity.attachGameView(view);

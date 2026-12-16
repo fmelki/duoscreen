@@ -1,12 +1,18 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <mgba/flags.h>
 #include "duo_core.h"
 
 #include <mgba/core/core.h>
 #include <mgba/core/serialize.h>
+#include <mgba/core/lockstep.h>
+#include <mgba/internal/gba/sio/lockstep.h>
 #include <mgba-util/audio-buffer.h>
 #include <mgba-util/audio-resampler.h>
 #include <mgba-util/vfs.h>
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <fcntl.h>
@@ -18,8 +24,18 @@ static void duo_no_log(struct mLogger* logger, int category, enum mLogLevel leve
 }
 static struct mLogger s_quietLogger = { .log = duo_no_log, .filter = NULL };
 
+struct DuoLinkUser {
+	struct mLockstepUser d;
+	volatile bool asleep;
+};
+
 struct DuoCore {
 	struct mCore* core;
+	// Link cable
+	struct DuoCore* peer;
+	struct GBASIOLockstepCoordinator* coordinator;
+	struct GBASIOLockstepDriver driver;
+	struct DuoLinkUser user;
 	mColor* video;
 	struct VFile* save;
 	bool resampling;
@@ -63,6 +79,7 @@ void duo_close(DuoCore* duo) {
 	if (!duo) {
 		return;
 	}
+	duo_link_close(duo);
 	if (duo->resampling) {
 		mAudioResamplerDeinit(&duo->resampler);
 		mAudioBufferDeinit(&duo->out);
@@ -84,7 +101,111 @@ void duo_set_keys(DuoCore* duo, uint32_t keys) {
 }
 
 void duo_run_frame(DuoCore* duo) {
-	duo->core->runFrame(duo->core);
+	DuoCore* peer = duo->peer;
+	if (!peer) {
+		duo->core->runFrame(duo->core);
+		return;
+	}
+	// Linked: let both games take turns in short slices until this game finishes a frame.
+	// When one is waiting on the cable, the link puts it to sleep and only the other runs.
+	uint32_t start = duo->core->frameCounter(duo->core);
+	int guard = 0;
+	while (duo->core->frameCounter(duo->core) == start && guard++ < 200000) {
+		bool ran = false;
+		if (!duo->user.asleep) {
+			duo->core->runLoop(duo->core);
+			ran = true;
+		}
+		if (!peer->user.asleep) {
+			peer->core->runLoop(peer->core);
+			ran = true;
+		}
+		if (!ran) {
+			break; // both asleep should never happen; don't spin
+		}
+	}
+	// The second game's sound isn't played; keep its buffer from filling.
+	struct mAudioBuffer* buf = peer->core->getAudioBuffer(peer->core);
+	if (buf) {
+		mAudioBufferClear(buf);
+	}
+}
+
+static void duo_link_sleep(struct mLockstepUser* user) {
+	((struct DuoLinkUser*) user)->asleep = true;
+}
+
+static void duo_link_wake(struct mLockstepUser* user) {
+	((struct DuoLinkUser*) user)->asleep = false;
+}
+
+static void duo_link_attach(DuoCore* duo, struct GBASIOLockstepCoordinator* coordinator) {
+	memset(&duo->user, 0, sizeof(duo->user));
+	duo->user.d.sleep = duo_link_sleep;
+	duo->user.d.wake = duo_link_wake;
+	GBASIOLockstepDriverCreate(&duo->driver, &duo->user.d);
+	GBASIOLockstepCoordinatorAttach(coordinator, &duo->driver);
+	duo->core->setPeripheral(duo->core, mPERIPH_GBA_LINK_PORT, &duo->driver.d);
+	duo->coordinator = coordinator;
+}
+
+static void duo_link_detach(DuoCore* duo) {
+	if (!duo->coordinator) {
+		return;
+	}
+	duo->core->setPeripheral(duo->core, mPERIPH_GBA_LINK_PORT, NULL);
+	GBASIOLockstepCoordinatorDetach(duo->coordinator, &duo->driver);
+	duo->coordinator = NULL;
+	duo->user.asleep = false;
+}
+
+bool duo_link_open(DuoCore* duo, const char* romPath, const char* savePath, bool peerFirst) {
+	duo_link_close(duo);
+	DuoCore* peer = duo_open(romPath, savePath);
+	if (!peer) {
+		return false;
+	}
+	struct GBASIOLockstepCoordinator* coordinator = calloc(1, sizeof(*coordinator));
+	GBASIOLockstepCoordinatorInit(coordinator);
+	if (peerFirst) {
+		duo_link_attach(peer, coordinator);
+		duo_link_attach(duo, coordinator);
+	} else {
+		duo_link_attach(duo, coordinator);
+		duo_link_attach(peer, coordinator);
+	}
+	duo->peer = peer;
+	return true;
+}
+
+void duo_link_close(DuoCore* duo) {
+	DuoCore* peer = duo->peer;
+	if (!peer) {
+		return;
+	}
+	struct GBASIOLockstepCoordinator* coordinator = duo->coordinator;
+	duo_link_detach(peer);
+	duo_link_detach(duo);
+	duo->peer = NULL;
+	duo_close(peer);
+	if (coordinator) {
+		GBASIOLockstepCoordinatorDeinit(coordinator);
+		free(coordinator);
+	}
+}
+
+bool duo_link_active(DuoCore* duo) {
+	return duo->peer != NULL;
+}
+
+void duo_link_set_keys(DuoCore* duo, uint32_t keys) {
+	if (duo->peer) {
+		duo->peer->core->setKeys(duo->peer->core, keys);
+	}
+}
+
+const uint32_t* duo_link_framebuffer(DuoCore* duo) {
+	return duo->peer ? (const uint32_t*) duo->peer->video : NULL;
 }
 
 uint32_t duo_frame_count(DuoCore* duo) {
@@ -135,6 +256,21 @@ void duo_write8(DuoCore* duo, uint32_t addr, uint8_t value) {
 
 void duo_patch32(DuoCore* duo, uint32_t addr, uint32_t value) {
 	duo->core->rawWrite32(duo->core, addr, -1, value);
+}
+
+bool duo_export_save(DuoCore* duo, const char* path) {
+	void* data = NULL;
+	size_t size = duo->core->savedataClone(duo->core, &data);
+	if (!size || !data) {
+		return false;
+	}
+	FILE* f = fopen(path, "wb");
+	bool ok = f && fwrite(data, 1, size, f) == size;
+	if (f) {
+		fclose(f);
+	}
+	free(data);
+	return ok;
 }
 
 bool duo_save_state(DuoCore* duo, const char* path) {
