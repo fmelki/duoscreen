@@ -40,13 +40,16 @@ final class Settings {
     static final int F_MENU_DJINN = 22;
     static final int F_MENU_ITEMS = 23;
     static final int F_MENU_STATUS = 24;
-    static final int FUNCTION_COUNT = 25;
+    static final int F_PANEL_TOGGLE = 25;
+    static final int F_SWAP_SCREENS = 26;
+    static final int FUNCTION_COUNT = 27;
 
     static final String[] FUNCTION_NAMES = {
         "Nothing", "A", "B", "L", "R", "Start", "Select", "Up", "Down", "Left", "Right",
         "Turbo A", "Turbo B", "Turbo L", "Turbo R", "Turbo Start", "Turbo Select",
         "Fast fwd (hold)", "Fast fwd (on/off)", "Quick save", "Quick load",
         "Psynergy menu", "Djinn menu", "Items menu", "Status menu",
+        "Panel on/off", "Swap screens",
     };
 
     private static final int[] BITS = {
@@ -99,6 +102,8 @@ final class Settings {
         {KeyEvent.KEYCODE_BUTTON_R2, F_FAST_HOLD},
         {KeyEvent.KEYCODE_BUTTON_START, F_START},
         {KeyEvent.KEYCODE_BUTTON_SELECT, F_SELECT},
+        {KeyEvent.KEYCODE_BUTTON_THUMBL, F_PANEL_TOGGLE},
+        {KeyEvent.KEYCODE_BUTTON_THUMBR, F_SWAP_SCREENS},
         {KeyEvent.KEYCODE_DPAD_UP, F_UP},
         {KeyEvent.KEYCODE_DPAD_DOWN, F_DOWN},
         {KeyEvent.KEYCODE_DPAD_LEFT, F_LEFT},
@@ -121,6 +126,12 @@ final class Settings {
     static final String[] TURBO_LABELS = {"7.5 per second", "10 per second", "15 per second", "30 per second"};
     static final int DEFAULT_TURBO = 1;
 
+    // ---------------------------------------------------------------- screens
+
+    static final int SCREENS_NORMAL = 0;    // game on top, panel on the bottom
+    static final int SCREENS_SWAPPED = 1;   // game on the bottom, panel on top
+    static final int SCREENS_PANEL_OFF = 2; // game on top, bottom screen free for other apps
+
     // ---------------------------------------------------------------- state
 
     private final SharedPreferences prefs;
@@ -129,12 +140,14 @@ final class Settings {
     volatile int speedIndex;
     volatile int turboIndex;
     volatile boolean enemyInfo;
+    volatile int screens;
 
     Settings(SharedPreferences prefs) {
         this.prefs = prefs;
         speedIndex = clamp(prefs.getInt("speed", DEFAULT_SPEED), SPEEDS.length);
         turboIndex = clamp(prefs.getInt("turbo", DEFAULT_TURBO), TURBO_PERIODS.length);
         enemyInfo = prefs.getBoolean("enemyInfo", true);
+        screens = clamp(prefs.getInt("screens", SCREENS_NORMAL), 3);
         String saved = prefs.getString("buttonMap", null);
         if (saved == null) {
             loadDefaults();
@@ -265,6 +278,11 @@ final class Settings {
     void cycleTurbo() {
         turboIndex = (turboIndex + 1) % TURBO_PERIODS.length;
         prefs.edit().putInt("turbo", turboIndex).apply();
+    }
+
+    void setScreens(int mode) {
+        screens = clamp(mode, 3);
+        prefs.edit().putInt("screens", screens).apply();
     }
 
     void setEnemyInfo(boolean on) {

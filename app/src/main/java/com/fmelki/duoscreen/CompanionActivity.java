@@ -13,9 +13,12 @@ import android.view.WindowManager;
  * the companion runs as its own activity launched on that display.
  */
 public final class CompanionActivity extends Activity {
+    static volatile CompanionActivity current;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        current = this;
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         CompanionView view = new CompanionView(this);
         setContentView(view);
@@ -48,6 +51,14 @@ public final class CompanionActivity extends Activity {
             return true;
         }
         return super.dispatchGenericMotionEvent(event);
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (current == this) {
+            current = null;
+        }
+        super.onDestroy();
     }
 
     @Override

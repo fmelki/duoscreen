@@ -7,26 +7,33 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.WindowManager;
 
-/** Shows the companion view on the second (bottom) display. */
+/** Shows either the companion panel or the game itself on the second (bottom) display. */
 final class CompanionPresentation extends Presentation {
     private final MainActivity activity;
-    private CompanionView view;
+    private final boolean showsGame;
 
-    CompanionPresentation(MainActivity activity, Display display) {
+    CompanionPresentation(MainActivity activity, Display display, boolean showsGame) {
         super(activity, display);
         this.activity = activity;
+        this.showsGame = showsGame;
     }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        view = new CompanionView(getContext());
-        setContentView(view);
-        activity.attachCompanion(view);
+        if (showsGame) {
+            GameView view = new GameView(getContext());
+            setContentView(view);
+            activity.attachGameView(view);
+        } else {
+            CompanionView view = new CompanionView(getContext());
+            setContentView(view);
+            activity.attachCompanion(view);
+        }
     }
 
-    // When the bottom screen has focus, controller input arrives here: pass it to the game.
+    // When this screen has focus, controller input arrives here: pass it to the game.
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
         return activity.handleKey(event) || super.dispatchKeyEvent(event);
@@ -37,7 +44,7 @@ final class CompanionPresentation extends Presentation {
         return activity.handleMotion(event) || super.dispatchGenericMotionEvent(event);
     }
 
-    // Back on the bottom screen should behave like back on the game screen, not close the panel.
+    // Back here should behave like back on the main screen, not close this screen.
     @Override
     @SuppressWarnings("deprecation")
     public void onBackPressed() {

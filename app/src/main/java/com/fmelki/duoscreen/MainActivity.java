@@ -34,6 +34,8 @@ public final class MainActivity extends Activity implements CompanionView.Listen
     static volatile MainActivity instance;
 
     private static final int REQ_ROM = 41;
+    private static final int REQ_SAVE = 42;
+    private static final int CMD_IMPORT = 3;
     private static final int CMD_SAVE = 1;
     private static final int CMD_LOAD = 2;
     private static final double GBA_FPS = 59.7275;
@@ -42,7 +44,8 @@ public final class MainActivity extends Activity implements CompanionView.Listen
     private File saveFile;
     private Settings settings;
 
-    private GameView gameView;
+    private volatile GameView gameView;
+    private Display secondDisplay;
     private CompanionView companion;
     private CompanionPresentation presentation;
     private EmuThread emu;
@@ -97,6 +100,18 @@ public final class MainActivity extends Activity implements CompanionView.Listen
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_SAVE) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                File staged = new File(getCacheDir(), "import.sav");
+                if (copyTo(data.getData(), staged) && staged.length() > 0 && staged.length() <= 512 * 1024) {
+                    commands.add(new int[] {CMD_IMPORT, 0});
+                } else {
+                    staged.delete();
+                    toast("That doesn't look like a GBA save file");
+                }
+            }
+            return;
+        }
         if (requestCode != REQ_ROM) {
             return;
         }
@@ -109,8 +124,12 @@ public final class MainActivity extends Activity implements CompanionView.Listen
     }
 
     private boolean copyRom(Uri uri) {
+        return copyTo(uri, romFile);
+    }
+
+    private boolean copyTo(Uri uri, File dest) {
         try (InputStream in = getContentResolver().openInputStream(uri);
-             OutputStream out = new FileOutputStream(romFile)) {
+             OutputStream out = new FileOutputStream(dest)) {
             if (in == null) {
                 return false;
             }
@@ -121,34 +140,103 @@ public final class MainActivity extends Activity implements CompanionView.Listen
             }
             return true;
         } catch (Exception e) {
-            romFile.delete();
+            dest.delete();
             return false;
         }
     }
 
     private void startGame() {
-        gameView = new GameView(this);
-        Display second = findSecondDisplay();
-        boolean placed = false;
-        if (second != null) {
-            setContentView(gameView);
-            placed = showOnSecondDisplay(second);
-        }
-        if (!placed) {
-            // Single screen: game on the left, companion on the right.
-            LinearLayout root = new LinearLayout(this);
-            root.setOrientation(LinearLayout.HORIZONTAL);
-            CompanionView view = new CompanionView(this);
-            root.addView(gameView, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 3f));
-            root.addView(view, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 2f));
-            setContentView(root);
-            attachCompanion(view);
-        }
+        secondDisplay = findSecondDisplay();
+        applyScreens(settings.screens, false);
         hideSystemBars();
         render = new RenderThread();
         render.start();
         emu = new EmuThread();
         emu.start();
+    }
+
+    /** Puts the game and the panel on the right screens. UI thread. */
+    private void applyScreens(int mode, boolean announce) {
+        releaseAll();
+        if (presentation != null) {
+            presentation.dismiss();
+            presentation = null;
+        }
+        CompanionActivity other = CompanionActivity.current;
+        if (other != null) {
+            other.finish();
+        }
+        companion = null;
+
+        if (secondDisplay == null) {
+            if (announce && mode != Settings.SCREENS_NORMAL) {
+                toast("This device has one screen, so the game and panel stay side by side");
+            }
+            showSideBySide();
+            settings.setScreens(Settings.SCREENS_NORMAL);
+            return;
+        }
+        switch (mode) {
+            case Settings.SCREENS_SWAPPED: {
+                CompanionView panel = new CompanionView(this);
+                setContentView(panel);
+                attachCompanion(panel);
+                try {
+                    presentation = new CompanionPresentation(this, secondDisplay, true);
+                    presentation.show();
+                } catch (RuntimeException e) {
+                    presentation = null;
+                    toast("This device won't let DuoScreen put the game on the bottom screen");
+                    applyScreens(Settings.SCREENS_NORMAL, false);
+                    return;
+                }
+                break;
+            }
+            case Settings.SCREENS_PANEL_OFF: {
+                GameView view = new GameView(this);
+                setContentView(view);
+                attachGameView(view);
+                if (announce) {
+                    String buttons = settings.buttonsFor(Settings.F_PANEL_TOGGLE);
+                    toast("Panel off. Press " + (buttons.isEmpty() ? "Back" : buttons + " or Back")
+                            + " to bring it back.");
+                }
+                break;
+            }
+            default: {
+                GameView view = new GameView(this);
+                setContentView(view);
+                attachGameView(view);
+                if (!showPanelOnSecondDisplay()) {
+                    showSideBySide();
+                }
+                break;
+            }
+        }
+        settings.setScreens(mode);
+        refreshCompanion();
+    }
+
+    private void showSideBySide() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.HORIZONTAL);
+        GameView view = new GameView(this);
+        CompanionView panel = new CompanionView(this);
+        root.addView(view, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 3f));
+        root.addView(panel, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 2f));
+        setContentView(root);
+        attachGameView(view);
+        attachCompanion(panel);
+    }
+
+    private void togglePanel() {
+        applyScreens(settings.screens == Settings.SCREENS_PANEL_OFF
+                ? Settings.SCREENS_NORMAL : Settings.SCREENS_PANEL_OFF, true);
+    }
+
+    private void swapScreens() {
+        applyScreens(settings.screens == Settings.SCREENS_SWAPPED
+                ? Settings.SCREENS_NORMAL : Settings.SCREENS_SWAPPED, true);
     }
 
     private Display findSecondDisplay() {
@@ -166,9 +254,9 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         return null;
     }
 
-    private boolean showOnSecondDisplay(Display display) {
+    private boolean showPanelOnSecondDisplay() {
         try {
-            presentation = new CompanionPresentation(this, display);
+            presentation = new CompanionPresentation(this, secondDisplay, false);
             presentation.show();
             return true;
         } catch (RuntimeException e) {
@@ -177,12 +265,16 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         try {
             Intent i = new Intent(this, CompanionActivity.class);
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
-            ActivityOptions opts = ActivityOptions.makeBasic().setLaunchDisplayId(display.getDisplayId());
+            ActivityOptions opts = ActivityOptions.makeBasic().setLaunchDisplayId(secondDisplay.getDisplayId());
             startActivity(i, opts.toBundle());
             return true;
         } catch (RuntimeException e) {
             return false;
         }
+    }
+
+    void attachGameView(GameView view) {
+        gameView = view;
     }
 
     void attachCompanion(CompanionView view) {
@@ -211,6 +303,8 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         }
         view.setControls(codes, names, funcs, selectedButton, Settings.TURBO_LABELS[settings.turboIndex],
                 settings.buttonsFor(Settings.F_FAST_HOLD), settings.buttonsFor(Settings.F_FAST_TOGGLE));
+        view.setScreens(settings.screens == Settings.SCREENS_SWAPPED,
+                settings.buttonsFor(Settings.F_PANEL_TOGGLE), settings.buttonsFor(Settings.F_SWAP_SCREENS));
     }
 
     // ---------------------------------------------------------------- save states
@@ -287,6 +381,10 @@ public final class MainActivity extends Activity implements CompanionView.Listen
     @Override
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
+        if (settings != null && settings.screens == Settings.SCREENS_PANEL_OFF && secondDisplay != null) {
+            applyScreens(Settings.SCREENS_NORMAL, false);
+            return;
+        }
         if (selectedButton != CompanionView.NO_BUTTON) {
             selectedButton = CompanionView.NO_BUTTON;
             refreshCompanion();
@@ -404,6 +502,12 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                 case Settings.F_MENU_ITEMS:
                 case Settings.F_MENU_STATUS:
                     openMenu(f);
+                    break;
+                case Settings.F_PANEL_TOGGLE:
+                    togglePanel();
+                    break;
+                case Settings.F_SWAP_SCREENS:
+                    swapScreens();
                     break;
                 default:
                     break;
@@ -542,6 +646,19 @@ public final class MainActivity extends Activity implements CompanionView.Listen
             case CompanionView.A_TURBO:
                 settings.cycleTurbo();
                 break;
+            case CompanionView.A_SWAP:
+                swapScreens();
+                return;
+            case CompanionView.A_PANEL_OFF:
+                applyScreens(Settings.SCREENS_PANEL_OFF, true);
+                return;
+            case CompanionView.A_IMPORT_SAVE: {
+                Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                pick.addCategory(Intent.CATEGORY_OPENABLE);
+                pick.setType("*/*");
+                startActivityForResult(pick, REQ_SAVE);
+                break;
+            }
             case CompanionView.A_RESET_CONTROLS:
                 selectedButton = CompanionView.NO_BUTTON;
                 settings.resetControls();
@@ -659,7 +776,10 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                     frameReady = false;
                 }
                 frame.setPixels(pixels, 0, Emulator.WIDTH, 0, 0, Emulator.WIDTH, Emulator.HEIGHT);
-                gameView.drawFrame(frame);
+                GameView view = gameView;
+                if (view != null) {
+                    view.drawFrame(frame);
+                }
             }
         }
     }
@@ -675,6 +795,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         private final GameState.Raw raw = new GameState.Raw();
         private final GameState.Tracker tracker = new GameState.Tracker();
         private AudioTrack track;
+        private int outputRate;
         private long frames;
         private long lastRead;
 
@@ -699,9 +820,9 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                 toast("Couldn't open that file. Restart DuoScreen and pick your .gba again.");
                 return;
             }
-            int rate = deviceSampleRate();
-            Emulator.nativeSetOutputRate(rate);
-            track = createTrack(rate);
+            outputRate = deviceSampleRate();
+            Emulator.nativeSetOutputRate(outputRate);
+            track = createTrack(outputRate);
 
             final double frameNs = 1e9 / GBA_FPS;
             long timerNext = System.nanoTime();
@@ -859,12 +980,39 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                     runOnUiThread(MainActivity.this::refreshSlots);
                 }
                 toast(ok ? "Saved to " + slotName(slot) : "Couldn't save");
+            } else if (cmd == CMD_IMPORT) {
+                importSave();
             } else if (cmd == CMD_LOAD) {
                 boolean ok = state.exists() && Emulator.nativeLoadState(state.getAbsolutePath());
                 tracker.reset();
                 lastRead = 0;
                 toast(ok ? "Loaded " + slotName(slot) : "Couldn't load " + slotName(slot));
             }
+        }
+
+        /** Swaps in an imported battery save: close the game, replace the save, start again. */
+        private void importSave() {
+            File staged = new File(getCacheDir(), "import.sav");
+            if (!staged.exists()) {
+                return;
+            }
+            Emulator.nativeClose();
+            boolean ok = true;
+            if (saveFile.exists()) {
+                ok = copyFile(saveFile, new File(getFilesDir(), "game.sav.bak"));
+            }
+            ok = ok && copyFile(staged, saveFile);
+            staged.delete();
+            if (!Emulator.nativeOpen(romFile.getAbsolutePath(), saveFile.getAbsolutePath())) {
+                toast("Couldn't restart the game");
+                running = false;
+                return;
+            }
+            Emulator.nativeSetOutputRate(outputRate);
+            tracker.reset();
+            lastRead = 0;
+            toast(ok ? "Save imported. The game has restarted, so pick Continue."
+                    : "Couldn't import that save");
         }
 
         private int deviceSampleRate() {
@@ -902,6 +1050,20 @@ public final class MainActivity extends Activity implements CompanionView.Listen
             } catch (RuntimeException e) {
                 return null;
             }
+        }
+    }
+
+    private static boolean copyFile(File from, File to) {
+        try (InputStream in = new java.io.FileInputStream(from);
+             OutputStream out = new FileOutputStream(to)) {
+            byte[] buf = new byte[1 << 16];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+            }
+            return true;
+        } catch (Exception e) {
+            return false;
         }
     }
 

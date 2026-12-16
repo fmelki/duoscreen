@@ -40,6 +40,9 @@ final class CompanionView extends View {
     static final int A_ASSIGN = 26;         // arg: Settings function for the selected button
     static final int A_PICKER_DONE = 27;
     static final int A_TURBO = 28;
+    static final int A_SWAP = 29;
+    static final int A_PANEL_OFF = 30;
+    static final int A_IMPORT_SAVE = 31;
     static final int NO_BUTTON = Integer.MIN_VALUE;
     private static final int T_PAGE = 30;   // tab press, handled here
 
@@ -47,6 +50,7 @@ final class CompanionView extends View {
     static final int PAGE_STATES = 1;
     static final int PAGE_CONTROLS = 2;
     static final int PAGE_SPEED = 3;
+    static final int PAGE_SCREENS = 4;
 
     static final int SLOTS = 6; // slot 0 is the quick-save slot
 
@@ -119,6 +123,9 @@ final class CompanionView extends View {
     private float downY;
     private float downScroll;
     private boolean dragging;
+    private boolean swapped;
+    private String panelButtons = "";
+    private String swapButtons = "";
     private Slot[] slots = new Slot[SLOTS];
     private int speedPercent;
     private int page = PAGE_MAIN;
@@ -185,6 +192,13 @@ final class CompanionView extends View {
         }
     }
 
+    void setScreens(boolean isSwapped, String panelNames, String swapNames) {
+        swapped = isSwapped;
+        panelButtons = panelNames;
+        swapButtons = swapNames;
+        invalidate();
+    }
+
     int page() {
         return page;
     }
@@ -207,6 +221,9 @@ final class CompanionView extends View {
                 break;
             case PAGE_SPEED:
                 drawSpeed(c, w, h, pad);
+                break;
+            case PAGE_SCREENS:
+                drawScreensPage(c, w, h, pad);
                 break;
             default:
                 drawMain(c, w, h, pad);
@@ -252,21 +269,26 @@ final class CompanionView extends View {
     /** Tabs across the top of the settings pages. Returns the y below them. */
     private float drawTabs(float w, float pad) {
         List<Btn> r = row(
-                new Btn(T_PAGE, PAGE_STATES, "Save states", null, page == PAGE_STATES ? 1 : 0),
+                new Btn(T_PAGE, PAGE_STATES, "Saves", null, page == PAGE_STATES ? 1 : 0),
                 new Btn(T_PAGE, PAGE_CONTROLS, "Controls", null, page == PAGE_CONTROLS ? 1 : 0),
                 new Btn(T_PAGE, PAGE_SPEED, "Speed", null, page == PAGE_SPEED ? 1 : 0),
-                new Btn(T_PAGE, PAGE_MAIN, "Back to game", null, 0));
+                new Btn(T_PAGE, PAGE_SCREENS, "Screens", null, page == PAGE_SCREENS ? 1 : 0),
+                new Btn(T_PAGE, PAGE_MAIN, "Back", null, 0));
         layoutRow(r, pad, w - pad, pad, 42 * dp);
         return pad + 42 * dp + 10 * dp;
     }
 
     private void drawStates(Canvas c, float w, float h, float pad) {
         float top = drawTabs(w, pad);
+        float importH = 40 * dp;
+        float importTop = h - pad - importH;
+        layoutRow(row(new Btn(A_IMPORT_SAVE, 0, "Import a game save file (.sav or .srm)", null, 0)),
+                pad, w - pad, importTop, importH);
         int cols = 2;
         int rows = (SLOTS + cols - 1) / cols;
         float gap = 8 * dp;
         float cw = (w - 2 * pad - gap) / cols;
-        float ch = (h - pad - top - (rows - 1) * gap) / rows;
+        float ch = (importTop - gap - top - (rows - 1) * gap) / rows;
         long now = System.currentTimeMillis();
         for (int i = 0; i < SLOTS; i++) {
             float x = pad + (i % cols) * (cw + gap);
@@ -449,6 +471,38 @@ final class CompanionView extends View {
         text.setColor(TEXT_3);
         wrapText(c, "100% is full speed. If this reads lower while fast forward is off, tell Claude the number.",
                 pad, w - pad, top + 20 * dp, 16 * dp);
+    }
+
+    private void drawScreensPage(Canvas c, float w, float h, float pad) {
+        float top = drawTabs(w, pad) + 8 * dp;
+        float bh = 48 * dp;
+
+        layoutRow(row(new Btn(A_SWAP, 0, "Swap screens", null, swapped ? 1 : 0)), pad, w - pad, top, bh);
+        top += bh + 18 * dp;
+        text.setTextSize(13 * dp);
+        text.setColor(TEXT_2);
+        String swapHelp = swapped
+                ? "The game is on the bottom screen. Tap to put it back on top."
+                : "Puts the game on the bottom screen and this panel on top.";
+        if (!swapButtons.isEmpty()) {
+            swapHelp += " Shortcut: " + swapButtons + ".";
+        }
+        top = wrapText(c, swapHelp, pad, w - pad, top, 18 * dp) + 22 * dp;
+
+        layoutRow(row(new Btn(A_PANEL_OFF, 0, "Turn off this panel", null, 0)), pad, w - pad, top, bh);
+        top += bh + 18 * dp;
+        text.setTextSize(13 * dp);
+        text.setColor(TEXT_2);
+        String panelHelp = "Frees the bottom screen for another app while you keep playing on top"
+                + (swapped ? " (the game moves back to the top screen)" : "")
+                + ". To bring this panel back, press "
+                + (panelButtons.isEmpty() ? "Back" : panelButtons + " or Back") + ".";
+        top = wrapText(c, panelHelp, pad, w - pad, top, 18 * dp) + 22 * dp;
+
+        text.setTextSize(12 * dp);
+        text.setColor(TEXT_3);
+        wrapText(c, "If the controller stops reaching the game after you use another app, tap the game screen once.",
+                pad, w - pad, top, 16 * dp);
     }
 
     private float layoutRowsFromBottom(List<List<Btn>> rows, float w, float h, float pad, float bh) {
