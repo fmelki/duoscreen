@@ -284,9 +284,9 @@ final class GameState {
             int[] tmp = new int[PSY_SLOTS];
             int count = 0;
             for (int k = 0; k < PSY_SLOTS; k++) {
-                int id = u32(b, o + R_PSYNERGY + 4 * k) & 0x3FF;
-                if (id != 0 && FIELD_PSYNERGY.get(id)) {
-                    tmp[count++] = id;
+                int ability = u32(b, o + R_PSYNERGY + 4 * k) & 0x3FF;
+                if (ability != 0 && FIELD_PSYNERGY.get(ability)) {
+                    tmp[count++] = ability;
                 }
             }
             f.fieldPsynergy = java.util.Arrays.copyOf(tmp, count);
