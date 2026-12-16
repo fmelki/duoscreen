@@ -56,19 +56,21 @@ public final class MainActivity extends Activity implements CompanionView.Listen
     private boolean frameReady;
 
     private volatile int padKeys;
-    private volatile int stickKeys;
-    private volatile int hatKeys;
+    private volatile int turboKeys;
     private volatile boolean fastToggle;
     private volatile boolean fastHeld;
     private volatile boolean speedChanged;
     private volatile GameState latest;
 
     // Main-thread-only state
-    private int listening = -1;
+    private final java.util.HashMap<Integer, Integer> held = new java.util.HashMap<>(); // button -> function
+    private int selectedButton = CompanionView.NO_BUTTON;
     private boolean sawKeyL2;
     private boolean sawKeyR2;
+    private boolean sawDpadKey;
     private boolean axisL2;
     private boolean axisR2;
+    private final boolean[] stickState = new boolean[12]; // LS x4, RS x4, hat x4
     private long lastBack;
 
     @Override
@@ -200,8 +202,15 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         }
         view.setToggles(fastToggle, settings.enemyInfo);
         view.setSpeedIndex(settings.speedIndex);
-        view.setKeyLabels(settings.keyLabels());
-        view.setListening(listening);
+        int[] codes = settings.buttons();
+        String[] names = new String[codes.length];
+        int[] funcs = new int[codes.length];
+        for (int i = 0; i < codes.length; i++) {
+            names[i] = Settings.buttonName(codes[i]);
+            funcs[i] = settings.functionFor(codes[i]);
+        }
+        view.setControls(codes, names, funcs, selectedButton, Settings.TURBO_LABELS[settings.turboIndex],
+                settings.buttonsFor(Settings.F_FAST_HOLD), settings.buttonsFor(Settings.F_FAST_TOGGLE));
     }
 
     // ---------------------------------------------------------------- save states
@@ -278,8 +287,8 @@ public final class MainActivity extends Activity implements CompanionView.Listen
     @Override
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
-        if (listening >= 0) {
-            listening = -1;
+        if (selectedButton != CompanionView.NO_BUTTON) {
+            selectedButton = CompanionView.NO_BUTTON;
             refreshCompanion();
             return;
         }
@@ -330,12 +339,19 @@ public final class MainActivity extends Activity implements CompanionView.Listen
             case KeyEvent.KEYCODE_VOLUME_DOWN:
             case KeyEvent.KEYCODE_VOLUME_MUTE:
             case KeyEvent.KEYCODE_POWER:
+            case KeyEvent.KEYCODE_APP_SWITCH:
                 return false;
             case KeyEvent.KEYCODE_BUTTON_L2:
                 sawKeyL2 = true;
                 break;
             case KeyEvent.KEYCODE_BUTTON_R2:
                 sawKeyR2 = true;
+                break;
+            case KeyEvent.KEYCODE_DPAD_UP:
+            case KeyEvent.KEYCODE_DPAD_DOWN:
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+            case KeyEvent.KEYCODE_DPAD_RIGHT:
+                sawDpadKey = true;
                 break;
             default:
                 break;
@@ -344,59 +360,75 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         if (action != KeyEvent.ACTION_DOWN && action != KeyEvent.ACTION_UP) {
             return false;
         }
-        return onButton(code, action == KeyEvent.ACTION_DOWN, e.getRepeatCount());
+        boolean handled = onButton(code, action == KeyEvent.ACTION_DOWN, e.getRepeatCount());
+        // Always keep controller buttons away from the system (an unused B would otherwise act as Back).
+        return handled || KeyEvent.isGamepadButton(code);
     }
 
+    private boolean controlsPageOpen() {
+        CompanionView view = companion;
+        return view != null && view.page() == CompanionView.PAGE_CONTROLS;
+    }
+
+    /** A physical button (or stick direction) went down or up. */
     private boolean onButton(int code, boolean down, int repeat) {
-        if (listening >= 0) {
+        if (controlsPageOpen()) {
             if (down && repeat == 0) {
-                settings.bind(listening, code);
-                listening = -1;
-                padKeys = 0;
-                fastHeld = false;
+                settings.addButtonIfNew(code);
+                selectedButton = code;
                 refreshCompanion();
             }
             return true;
         }
-        int act = settings.actionFor(code);
-        if (act < 0) {
-            return false;
+        int f = settings.functionFor(code);
+        if (down) {
+            held.put(code, f);
+        } else {
+            held.remove(code);
         }
-        int bit = Settings.GBA_BITS[act];
-        if (bit != 0) {
-            if (down) {
-                padKeys |= bit;
-            } else {
-                padKeys &= ~bit;
+        recomputeHeld();
+        if (down && repeat == 0) {
+            switch (f) {
+                case Settings.F_FAST_TOGGLE:
+                    fastToggle = !fastToggle;
+                    refreshCompanion();
+                    break;
+                case Settings.F_QUICK_SAVE:
+                    commands.add(new int[] {CMD_SAVE, 0});
+                    break;
+                case Settings.F_QUICK_LOAD:
+                    quickLoad();
+                    break;
+                case Settings.F_MENU_PSYNERGY:
+                case Settings.F_MENU_DJINN:
+                case Settings.F_MENU_ITEMS:
+                case Settings.F_MENU_STATUS:
+                    openMenu(f);
+                    break;
+                default:
+                    break;
             }
-            return true;
         }
-        if (act == Settings.ACT_FAST_HOLD) {
-            fastHeld = down;
-            return true;
+        return f != Settings.F_NONE;
+    }
+
+    private void recomputeHeld() {
+        int keys = 0;
+        int turbo = 0;
+        boolean fast = false;
+        for (int f : held.values()) {
+            keys |= Settings.heldBit(f);
+            turbo |= Settings.turboBit(f);
+            fast |= f == Settings.F_FAST_HOLD;
         }
-        if (!down || repeat > 0) {
-            return true;
-        }
-        switch (act) {
-            case Settings.ACT_FAST_TOGGLE:
-                fastToggle = !fastToggle;
-                refreshCompanion();
-                break;
-            case Settings.ACT_QUICK_SAVE:
-                commands.add(new int[] {CMD_SAVE, 0});
-                break;
-            case Settings.ACT_QUICK_LOAD:
-                if (slotFile(0).exists()) {
-                    commands.add(new int[] {CMD_LOAD, 0});
-                } else {
-                    toast("No quick save yet");
-                }
-                break;
-            default:
-                break;
-        }
-        return true;
+        padKeys = keys;
+        turboKeys = turbo;
+        fastHeld = fast;
+    }
+
+    private void releaseAll() {
+        held.clear();
+        recomputeHeld();
     }
 
     boolean handleMotion(MotionEvent e) {
@@ -404,8 +436,21 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                 || e.getAction() != MotionEvent.ACTION_MOVE) {
             return false;
         }
-        stickKeys = directions(e.getAxisValue(MotionEvent.AXIS_X), e.getAxisValue(MotionEvent.AXIS_Y));
-        hatKeys = directions(e.getAxisValue(MotionEvent.AXIS_HAT_X), e.getAxisValue(MotionEvent.AXIS_HAT_Y));
+        // Left stick
+        stick(0, e.getAxisValue(MotionEvent.AXIS_X), e.getAxisValue(MotionEvent.AXIS_Y),
+                Settings.VK_LS_UP, Settings.VK_LS_DOWN, Settings.VK_LS_LEFT, Settings.VK_LS_RIGHT);
+        // Right stick: usually Z/RZ, some controllers use RX/RY
+        InputDevice dev = e.getDevice();
+        boolean zAxes = dev == null || dev.getMotionRange(MotionEvent.AXIS_Z) != null;
+        float rx = e.getAxisValue(zAxes ? MotionEvent.AXIS_Z : MotionEvent.AXIS_RX);
+        float ry = e.getAxisValue(zAxes ? MotionEvent.AXIS_RZ : MotionEvent.AXIS_RY);
+        stick(4, rx, ry, Settings.VK_RS_UP, Settings.VK_RS_DOWN, Settings.VK_RS_LEFT, Settings.VK_RS_RIGHT);
+        // D-pad reported as a hat, unless it also sends d-pad buttons
+        if (!sawDpadKey) {
+            stick(8, e.getAxisValue(MotionEvent.AXIS_HAT_X), e.getAxisValue(MotionEvent.AXIS_HAT_Y),
+                    KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN,
+                    KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT);
+        }
         // Analog triggers become L2/R2 presses, unless the device already sends them as buttons.
         if (!sawKeyL2) {
             boolean l2 = Math.max(e.getAxisValue(MotionEvent.AXIS_LTRIGGER), e.getAxisValue(MotionEvent.AXIS_BRAKE)) > 0.5f;
@@ -424,44 +469,37 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         return true;
     }
 
-    private static int directions(float x, float y) {
-        int k = 0;
-        if (x < -0.5f) k |= Emulator.KEY_LEFT;
-        if (x > 0.5f) k |= Emulator.KEY_RIGHT;
-        if (y < -0.5f) k |= Emulator.KEY_UP;
-        if (y > 0.5f) k |= Emulator.KEY_DOWN;
-        return k;
+    /** Turns a stick or hat into four direction buttons, firing presses and releases on change. */
+    private void stick(int base, float x, float y, int up, int down, int left, int right) {
+        edge(base, y < -0.5f, up);
+        edge(base + 1, y > 0.5f, down);
+        edge(base + 2, x < -0.5f, left);
+        edge(base + 3, x > 0.5f, right);
+    }
+
+    private void edge(int index, boolean pressedNow, int code) {
+        if (stickState[index] != pressedNow) {
+            stickState[index] = pressedNow;
+            onButton(code, pressedNow, 0);
+        }
     }
 
     // ---------------------------------------------------------------- touch
 
     @Override
     public void onAction(int action, int arg) {
-        GameState s = latest;
-        boolean battle = s != null && s.inBattle;
         switch (action) {
             case CompanionView.A_PSYNERGY:
-                if (fieldMacroAllowed(battle)) {
-                    macro.press(Emulator.KEY_SELECT, 20).press(Emulator.KEY_A, 30);
-                }
+                openMenu(Settings.F_MENU_PSYNERGY);
                 break;
             case CompanionView.A_DJINN:
-                if (s != null && !s.anyDjinn) {
-                    toast("No Djinn yet");
-                } else if (fieldMacroAllowed(battle)) {
-                    macro.press(Emulator.KEY_SELECT, 20).press(Emulator.KEY_RIGHT, 8).press(Emulator.KEY_A, 30);
-                }
+                openMenu(Settings.F_MENU_DJINN);
                 break;
             case CompanionView.A_ITEMS:
-                if (fieldMacroAllowed(battle)) {
-                    macro.press(Emulator.KEY_SELECT, 20).press(Emulator.KEY_LEFT, 8)
-                            .press(Emulator.KEY_LEFT, 8).press(Emulator.KEY_A, 30);
-                }
+                openMenu(Settings.F_MENU_ITEMS);
                 break;
             case CompanionView.A_STATUS:
-                if (fieldMacroAllowed(battle)) {
-                    macro.press(Emulator.KEY_SELECT, 20).press(Emulator.KEY_LEFT, 8).press(Emulator.KEY_A, 30);
-                }
+                openMenu(Settings.F_MENU_STATUS);
                 break;
             case CompanionView.A_L:
                 macro.hold(Emulator.KEY_L, 6);
@@ -476,11 +514,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                 commands.add(new int[] {CMD_SAVE, 0});
                 break;
             case CompanionView.A_QUICK_LOAD:
-                if (slotFile(0).exists()) {
-                    commands.add(new int[] {CMD_LOAD, 0});
-                } else {
-                    toast("No quick save yet");
-                }
+                quickLoad();
                 break;
             case CompanionView.A_SLOT_SAVE:
                 commands.add(new int[] {CMD_SAVE, arg});
@@ -493,12 +527,23 @@ public final class MainActivity extends Activity implements CompanionView.Listen
             case CompanionView.A_ENEMY_INFO:
                 settings.setEnemyInfo(!settings.enemyInfo);
                 break;
-            case CompanionView.A_BIND:
-                listening = listening == arg ? -1 : arg;
-                padKeys = 0;
+            case CompanionView.A_SELECT_BUTTON:
+                selectedButton = arg;
+                break;
+            case CompanionView.A_ASSIGN:
+                if (selectedButton != CompanionView.NO_BUTTON) {
+                    settings.assign(selectedButton, arg);
+                }
+                selectedButton = CompanionView.NO_BUTTON;
+                break;
+            case CompanionView.A_PICKER_DONE:
+                selectedButton = CompanionView.NO_BUTTON;
+                break;
+            case CompanionView.A_TURBO:
+                settings.cycleTurbo();
                 break;
             case CompanionView.A_RESET_CONTROLS:
-                listening = -1;
+                selectedButton = CompanionView.NO_BUTTON;
                 settings.resetControls();
                 toast("Controls reset");
                 break;
@@ -507,8 +552,9 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                 speedChanged = true;
                 break;
             case CompanionView.A_PAGE:
-                if (arg != CompanionView.PAGE_CONTROLS) {
-                    listening = -1;
+                selectedButton = CompanionView.NO_BUTTON;
+                if (arg == CompanionView.PAGE_CONTROLS) {
+                    releaseAll(); // the controller picks buttons on this page, so stop any held input
                 }
                 if (arg == CompanionView.PAGE_STATES) {
                     refreshSlots();
@@ -518,6 +564,44 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                 break;
         }
         refreshCompanion();
+    }
+
+    /** Opens one of the game's field menus by pressing the buttons for you. */
+    private void openMenu(int f) {
+        GameState s = latest;
+        boolean battle = s != null && s.inBattle;
+        if (f == Settings.F_MENU_DJINN && s != null && !s.anyDjinn) {
+            toast("No Djinn yet");
+            return;
+        }
+        if (!fieldMacroAllowed(battle)) {
+            return;
+        }
+        switch (f) {
+            case Settings.F_MENU_PSYNERGY:
+                macro.press(Emulator.KEY_SELECT, 20).press(Emulator.KEY_A, 30);
+                break;
+            case Settings.F_MENU_DJINN:
+                macro.press(Emulator.KEY_SELECT, 20).press(Emulator.KEY_RIGHT, 8).press(Emulator.KEY_A, 30);
+                break;
+            case Settings.F_MENU_ITEMS:
+                macro.press(Emulator.KEY_SELECT, 20).press(Emulator.KEY_LEFT, 8)
+                        .press(Emulator.KEY_LEFT, 8).press(Emulator.KEY_A, 30);
+                break;
+            case Settings.F_MENU_STATUS:
+                macro.press(Emulator.KEY_SELECT, 20).press(Emulator.KEY_LEFT, 8).press(Emulator.KEY_A, 30);
+                break;
+            default:
+                break;
+        }
+    }
+
+    private void quickLoad() {
+        if (slotFile(0).exists()) {
+            commands.add(new int[] {CMD_LOAD, 0});
+        } else {
+            toast("No quick save yet");
+        }
     }
 
     private boolean fieldMacroAllowed(boolean battle) {
@@ -726,7 +810,9 @@ public final class MainActivity extends Activity implements CompanionView.Listen
 
         /** Runs one game frame. With sound on, the blocking write keeps the game at real speed. */
         private void stepFrame(boolean withSound) {
-            int keys = padKeys | stickKeys | hatKeys | macro.next();
+            int period = Settings.TURBO_PERIODS[settings.turboIndex];
+            boolean turboOn = (frames % period) < period / 2;
+            int keys = padKeys | (turboOn ? turboKeys : 0) | macro.next();
             Emulator.nativeRunFrame(keys);
             frames++;
             int n = Emulator.nativeReadAudio(audio);

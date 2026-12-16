@@ -33,10 +33,14 @@ final class CompanionView extends View {
     static final int A_ENEMY_INFO = 10;
     static final int A_SLOT_SAVE = 20;      // arg: slot
     static final int A_SLOT_LOAD = 21;      // arg: slot
-    static final int A_BIND = 22;           // arg: Settings action
+    static final int A_SELECT_BUTTON = 22;  // arg: button code
     static final int A_RESET_CONTROLS = 23;
     static final int A_SPEED = 24;          // arg: speed index
     static final int A_PAGE = 25;           // arg: page now showing
+    static final int A_ASSIGN = 26;         // arg: Settings function for the selected button
+    static final int A_PICKER_DONE = 27;
+    static final int A_TURBO = 28;
+    static final int NO_BUTTON = Integer.MIN_VALUE;
     private static final int T_PAGE = 30;   // tab press, handled here
 
     static final int PAGE_MAIN = 0;
@@ -75,6 +79,8 @@ final class CompanionView extends View {
         final String label;
         final String sub;
         final int style; // 0 normal, 1 on, 2 warning, 3 disabled
+        boolean inList;  // part of the scrolling button list
+        boolean dimSub;
 
         final RectF rect = new RectF();
 
@@ -100,8 +106,19 @@ final class CompanionView extends View {
     private boolean fastOn;
     private boolean enemyInfo = true;
     private int speedIndex = Settings.DEFAULT_SPEED;
-    private String[] keyLabels = new String[Settings.ACTION_COUNT];
-    private int listening = -1;
+    private int[] ctlCodes = new int[0];
+    private String[] ctlNames = new String[0];
+    private int[] ctlFuncs = new int[0];
+    private int ctlSelected = NO_BUTTON;
+    private String turboLabel = "";
+    private String fastHoldNames = "";
+    private String fastToggleNames = "";
+    private float listTop;
+    private float listBottom;
+    private float scrollY;
+    private float downY;
+    private float downScroll;
+    private boolean dragging;
     private Slot[] slots = new Slot[SLOTS];
     private int speedPercent;
     private int page = PAGE_MAIN;
@@ -142,13 +159,15 @@ final class CompanionView extends View {
         invalidate();
     }
 
-    void setKeyLabels(String[] labels) {
-        keyLabels = labels;
-        invalidate();
-    }
-
-    void setListening(int action) {
-        listening = action;
+    void setControls(int[] codes, String[] names, int[] funcs, int selected, String turbo,
+                     String holdNames, String toggleNames) {
+        ctlCodes = codes;
+        ctlNames = names;
+        ctlFuncs = funcs;
+        ctlSelected = selected;
+        turboLabel = turbo;
+        fastHoldNames = holdNames;
+        fastToggleNames = toggleNames;
         invalidate();
     }
 
@@ -297,29 +316,92 @@ final class CompanionView extends View {
 
     private void drawControls(Canvas c, float w, float h, float pad) {
         float top = drawTabs(w, pad);
+        if (ctlSelected != NO_BUTTON) {
+            drawPicker(c, w, h, pad, top);
+            return;
+        }
         text.setTextSize(12 * dp);
-        text.setColor(listening >= 0 ? AMBER : TEXT_2);
-        String hint = listening >= 0
-                ? "Press the button for " + Settings.ACTION_NAMES[listening] + " (tap it again to cancel)"
-                : "Tap an action, then press the button you want for it. The left stick always moves.";
-        top = wrapText(c, hint, pad, w - pad, top + 10 * dp, 15 * dp) + 6 * dp;
+        text.setColor(TEXT_2);
+        top = wrapText(c, "Tap a button, or press it on your controller, then choose what it does. "
+                + "While this page is open your controller picks buttons here instead of playing.",
+                pad, w - pad, top + 8 * dp, 15 * dp) + 10 * dp;
 
         float bh = 40 * dp;
         float gap = 6 * dp;
+        float bottomRow = h - pad - bh;
+        layoutRow(row(new Btn(A_TURBO, 0, "Turbo: " + turboLabel, null, 0),
+                new Btn(A_RESET_CONTROLS, 0, "Reset to defaults", null, 0)), pad, w - pad, bottomRow, bh);
+
+        listTop = top;
+        listBottom = bottomRow - gap;
+        float rh = 46 * dp;
         int cols = 2;
-        int rows = (Settings.ACTION_COUNT + cols - 1) / cols;
-        float resetTop = h - pad - bh;
-        float rh = Math.min(50 * dp, (resetTop - gap - top - (rows - 1) * gap) / rows);
+        int rows = (ctlCodes.length + cols - 1) / cols;
+        float content = rows * (rh + gap) - gap;
+        float maxScroll = Math.max(0, content - (listBottom - listTop));
+        scrollY = Math.max(0, Math.min(maxScroll, scrollY));
         float cw = (w - 2 * pad - gap) / cols;
-        for (int a = 0; a < Settings.ACTION_COUNT; a++) {
-            float x = pad + (a % cols) * (cw + gap);
-            float y = top + (a / cols) * (rh + gap);
-            String key = listening == a ? "Press a button…" : keyLabels[a];
-            Btn b = new Btn(A_BIND, a, Settings.ACTION_NAMES[a], key, listening == a ? 2 : 0);
+
+        c.save();
+        c.clipRect(0, listTop, w, listBottom);
+        for (int i = 0; i < ctlCodes.length; i++) {
+            float x = pad + (i % cols) * (cw + gap);
+            float y = listTop + (i / cols) * (rh + gap) - scrollY;
+            int f = ctlFuncs[i];
+            Btn b = new Btn(A_SELECT_BUTTON, ctlCodes[i], ctlNames[i], Settings.FUNCTION_NAMES[f], 0);
+            b.inList = true;
+            b.dimSub = f == Settings.F_NONE;
+            b.rect.set(x, y, x + cw, y + rh);
+            buttons.add(b);
+            drawButton(c, b);
+        }
+        c.restore();
+        if (maxScroll > 0) {
+            float trackH = listBottom - listTop;
+            float thumbH = Math.max(24 * dp, trackH * trackH / content);
+            float thumbY = listTop + (trackH - thumbH) * (scrollY / maxScroll);
+            tmp.set(w - 4 * dp, thumbY, w - 1 * dp, thumbY + thumbH);
+            fill.setColor(TEXT_3);
+            c.drawRoundRect(tmp, 2 * dp, 2 * dp, fill);
+        }
+    }
+
+    private void drawPicker(Canvas c, float w, float h, float pad, float top) {
+        int current = Settings.F_NONE;
+        String name = "";
+        for (int i = 0; i < ctlCodes.length; i++) {
+            if (ctlCodes[i] == ctlSelected) {
+                current = ctlFuncs[i];
+                name = ctlNames[i];
+            }
+        }
+        bold(true);
+        text.setTextSize(15 * dp);
+        text.setColor(TEXT);
+        c.drawText("What should " + name + " do?", pad, top + 16 * dp, text);
+        bold(false);
+        text.setTextSize(12 * dp);
+        text.setColor(TEXT_2);
+        c.drawText("Now: " + Settings.FUNCTION_NAMES[current] + ". Press another button to switch to it.",
+                pad, top + 34 * dp, text);
+        top += 46 * dp;
+
+        float bh = 40 * dp;
+        float gap = 6 * dp;
+        float bottomRow = h - pad - bh;
+        layoutRow(row(new Btn(A_PICKER_DONE, 0, "Back to the list", null, 0)), pad, w - pad, bottomRow, bh);
+
+        int cols = 4;
+        int rows = (Settings.FUNCTION_COUNT + cols - 1) / cols;
+        float rh = Math.min(46 * dp, (bottomRow - gap - top - (rows - 1) * gap) / rows);
+        float cw = (w - 2 * pad - (cols - 1) * gap) / cols;
+        for (int f = 0; f < Settings.FUNCTION_COUNT; f++) {
+            float x = pad + (f % cols) * (cw + gap);
+            float y = top + (f / cols) * (rh + gap);
+            Btn b = new Btn(A_ASSIGN, f, Settings.FUNCTION_NAMES[f], null, f == current ? 1 : 0);
             b.rect.set(x, y, x + cw, y + rh);
             buttons.add(b);
         }
-        layoutRow(row(new Btn(A_RESET_CONTROLS, 0, "Reset to defaults", null, 0)), pad, w - pad, resetTop, bh);
     }
 
     private void drawSpeed(Canvas c, float w, float h, float pad) {
@@ -347,14 +429,12 @@ final class CompanionView extends View {
 
         text.setTextSize(13 * dp);
         text.setColor(TEXT_2);
-        String hold = keyLabels[Settings.ACT_FAST_HOLD];
-        String toggle = keyLabels[Settings.ACT_FAST_TOGGLE];
         StringBuilder help = new StringBuilder();
-        if (hold != null && !"Not set".equals(hold)) {
-            help.append("Hold ").append(hold).append(" to fast forward. ");
+        if (!fastHoldNames.isEmpty()) {
+            help.append("Hold ").append(fastHoldNames).append(" to fast forward. ");
         }
-        if (toggle != null && !"Not set".equals(toggle)) {
-            help.append("Press ").append(toggle).append(" to switch it on or off. ");
+        if (!fastToggleNames.isEmpty()) {
+            help.append("Press ").append(fastToggleNames).append(" to switch it on or off. ");
         }
         help.append("The Fast forward button on the game screen leaves it on until you tap it again. "
                 + "You can change these buttons on the Controls tab.");
@@ -403,36 +483,44 @@ final class CompanionView extends View {
 
     private void drawButtons(Canvas c) {
         for (Btn b : buttons) {
-            int color;
-            switch (b.style) {
-                case 1: color = BUTTON_ON; break;
-                case 2: color = BUTTON_WARN; break;
-                case 3: color = CARD_DIM; break;
-                default: color = BUTTON; break;
-            }
-            if (b == pressed && b.style != 3) {
-                color = BUTTON_PRESSED;
-            }
-            fill.setColor(color);
-            c.drawRoundRect(b.rect, 10 * dp, 10 * dp, fill);
-            int textColor = b.style == 3 ? TEXT_3 : TEXT;
-            if (b.sub == null) {
-                float size = fitText(b.label, 14, b.rect.width() - 10 * dp);
-                text.setColor(textColor);
-                text.setTextAlign(Paint.Align.CENTER);
-                c.drawText(b.label, b.rect.centerX(), b.rect.centerY() + size * dp * 0.35f, text);
-                text.setTextAlign(Paint.Align.LEFT);
-            } else {
-                float inner = b.rect.width() - 16 * dp;
-                fitText(b.label, 13, inner);
-                text.setColor(textColor);
-                c.drawText(b.label, b.rect.left + 8 * dp, b.rect.centerY() - 2 * dp, text);
-                float subSize = fitText(b.sub, 12, inner);
-                text.setColor(b.style == 2 ? TEXT : TEXT_2);
-                c.drawText(b.sub, b.rect.left + 8 * dp, b.rect.centerY() + subSize * dp + 1 * dp, text);
+            if (!b.inList) {
+                drawButton(c, b);
             }
         }
         text.setTextAlign(Paint.Align.LEFT);
+    }
+
+    private void drawButton(Canvas c, Btn b) {
+        int color;
+        switch (b.style) {
+            case 1: color = BUTTON_ON; break;
+            case 2: color = BUTTON_WARN; break;
+            case 3: color = CARD_DIM; break;
+            default: color = BUTTON; break;
+        }
+        if (b == pressed && b.style != 3) {
+            color = BUTTON_PRESSED;
+        }
+        fill.setColor(color);
+        c.drawRoundRect(b.rect, 10 * dp, 10 * dp, fill);
+        int textColor = b.style == 3 ? TEXT_3 : TEXT;
+        if (b.sub == null) {
+            float size = fitText(b.label, 14, b.rect.width() - 10 * dp);
+            text.setColor(textColor);
+            text.setTextAlign(Paint.Align.CENTER);
+            c.drawText(b.label, b.rect.centerX(), b.rect.centerY() + size * dp * 0.35f, text);
+            text.setTextAlign(Paint.Align.LEFT);
+        } else {
+            float inner = b.rect.width() - 16 * dp;
+            bold(true);
+            fitText(b.label, 13, inner);
+            text.setColor(textColor);
+            c.drawText(b.label, b.rect.left + 8 * dp, b.rect.centerY() - 2 * dp, text);
+            bold(false);
+            float subSize = fitText(b.sub, 12, inner);
+            text.setColor(b.dimSub ? TEXT_3 : (b.style == 2 ? TEXT : TEXT_2));
+            c.drawText(b.sub, b.rect.left + 8 * dp, b.rect.centerY() + subSize * dp + 1 * dp, text);
+        }
     }
 
     /** Sets the text size so s fits in width; returns the size in dp. */
@@ -717,19 +805,35 @@ final class CompanionView extends View {
         switch (e.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
                 pressed = hit(x, y);
+                downY = y;
+                downScroll = scrollY;
+                dragging = false;
                 invalidate();
                 return true;
+            case MotionEvent.ACTION_MOVE:
+                if (listVisible() && downY >= listTop && downY <= listBottom
+                        && (dragging || Math.abs(y - downY) > 8 * dp)) {
+                    dragging = true;
+                    pressed = null;
+                    scrollY = downScroll - (y - downY);
+                    invalidate();
+                }
+                return true;
             case MotionEvent.ACTION_UP:
-                Btn b = hit(x, y);
-                if (b != null && pressed != null && b.action == pressed.action && b.arg == pressed.arg) {
-                    performClick();
-                    handle(b);
+                if (!dragging) {
+                    Btn b = hit(x, y);
+                    if (b != null && pressed != null && b.action == pressed.action && b.arg == pressed.arg) {
+                        performClick();
+                        handle(b);
+                    }
                 }
                 pressed = null;
+                dragging = false;
                 invalidate();
                 return true;
             case MotionEvent.ACTION_CANCEL:
                 pressed = null;
+                dragging = false;
                 invalidate();
                 return true;
             default:
@@ -770,8 +874,15 @@ final class CompanionView extends View {
         }
     }
 
+    private boolean listVisible() {
+        return page == PAGE_CONTROLS && ctlSelected == NO_BUTTON;
+    }
+
     private Btn hit(float x, float y) {
         for (Btn b : buttons) {
+            if (b.inList && (y < listTop || y > listBottom)) {
+                continue;
+            }
             if (b.rect.contains(x, y)) {
                 return b;
             }

@@ -3,112 +3,268 @@ package com.fmelki.duoscreen;
 import android.content.SharedPreferences;
 import android.view.KeyEvent;
 
-/** Saved user settings: controller mapping, fast-forward speed and display options. */
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Saved user settings. Controls are stored per physical button: every button on the
+ * controller has exactly one function, and several buttons may share a function.
+ */
 final class Settings {
-    // Actions a controller button can be mapped to
-    static final int ACT_A = 0;
-    static final int ACT_B = 1;
-    static final int ACT_L = 2;
-    static final int ACT_R = 3;
-    static final int ACT_START = 4;
-    static final int ACT_SELECT = 5;
-    static final int ACT_UP = 6;
-    static final int ACT_DOWN = 7;
-    static final int ACT_LEFT = 8;
-    static final int ACT_RIGHT = 9;
-    static final int ACT_FAST_HOLD = 10;
-    static final int ACT_FAST_TOGGLE = 11;
-    static final int ACT_QUICK_SAVE = 12;
-    static final int ACT_QUICK_LOAD = 13;
-    static final int ACTION_COUNT = 14;
+    // ---------------------------------------------------------------- functions
 
-    static final String[] ACTION_NAMES = {
-        "A", "B", "L", "R", "Start", "Select", "Up", "Down", "Left", "Right",
-        "Fast forward (hold)", "Fast forward (toggle)", "Quick save", "Quick load",
+    static final int F_NONE = 0;
+    static final int F_A = 1;
+    static final int F_B = 2;
+    static final int F_L = 3;
+    static final int F_R = 4;
+    static final int F_START = 5;
+    static final int F_SELECT = 6;
+    static final int F_UP = 7;
+    static final int F_DOWN = 8;
+    static final int F_LEFT = 9;
+    static final int F_RIGHT = 10;
+    static final int F_TURBO_A = 11;
+    static final int F_TURBO_B = 12;
+    static final int F_TURBO_L = 13;
+    static final int F_TURBO_R = 14;
+    static final int F_TURBO_START = 15;
+    static final int F_TURBO_SELECT = 16;
+    static final int F_FAST_HOLD = 17;
+    static final int F_FAST_TOGGLE = 18;
+    static final int F_QUICK_SAVE = 19;
+    static final int F_QUICK_LOAD = 20;
+    static final int F_MENU_PSYNERGY = 21;
+    static final int F_MENU_DJINN = 22;
+    static final int F_MENU_ITEMS = 23;
+    static final int F_MENU_STATUS = 24;
+    static final int FUNCTION_COUNT = 25;
+
+    static final String[] FUNCTION_NAMES = {
+        "Nothing", "A", "B", "L", "R", "Start", "Select", "Up", "Down", "Left", "Right",
+        "Turbo A", "Turbo B", "Turbo L", "Turbo R", "Turbo Start", "Turbo Select",
+        "Fast fwd (hold)", "Fast fwd (on/off)", "Quick save", "Quick load",
+        "Psynergy menu", "Djinn menu", "Items menu", "Status menu",
     };
 
-    static final int[] GBA_BITS = {
-        Emulator.KEY_A, Emulator.KEY_B, Emulator.KEY_L, Emulator.KEY_R, Emulator.KEY_START,
+    private static final int[] BITS = {
+        0, Emulator.KEY_A, Emulator.KEY_B, Emulator.KEY_L, Emulator.KEY_R, Emulator.KEY_START,
         Emulator.KEY_SELECT, Emulator.KEY_UP, Emulator.KEY_DOWN, Emulator.KEY_LEFT, Emulator.KEY_RIGHT,
-        0, 0, 0, 0,
+        Emulator.KEY_A, Emulator.KEY_B, Emulator.KEY_L, Emulator.KEY_R, Emulator.KEY_START, Emulator.KEY_SELECT,
     };
 
-    private static final int NONE = KeyEvent.KEYCODE_UNKNOWN;
+    /** GBA key held while the button is held, or 0. */
+    static int heldBit(int f) {
+        return f >= F_A && f <= F_RIGHT ? BITS[f] : 0;
+    }
 
-    static final int[] DEFAULT_KEYS = {
-        KeyEvent.KEYCODE_BUTTON_B,      // right face button -> A
-        KeyEvent.KEYCODE_BUTTON_A,      // bottom face button -> B
-        KeyEvent.KEYCODE_BUTTON_L1,
-        KeyEvent.KEYCODE_BUTTON_R1,
-        KeyEvent.KEYCODE_BUTTON_START,
-        KeyEvent.KEYCODE_BUTTON_SELECT,
-        KeyEvent.KEYCODE_DPAD_UP,
-        KeyEvent.KEYCODE_DPAD_DOWN,
-        KeyEvent.KEYCODE_DPAD_LEFT,
-        KeyEvent.KEYCODE_DPAD_RIGHT,
-        KeyEvent.KEYCODE_BUTTON_R2,     // fast forward while held
-        NONE,
-        NONE,
-        NONE,
+    /** GBA key pressed repeatedly while the button is held, or 0. */
+    static int turboBit(int f) {
+        return f >= F_TURBO_A && f <= F_TURBO_SELECT ? BITS[f] : 0;
+    }
+
+    // ---------------------------------------------------------------- physical buttons
+
+    // Stick directions aren't Android key codes, so they get codes of their own.
+    static final int VK_LS_UP = 10001;
+    static final int VK_LS_DOWN = 10002;
+    static final int VK_LS_LEFT = 10003;
+    static final int VK_LS_RIGHT = 10004;
+    static final int VK_RS_UP = 10005;
+    static final int VK_RS_DOWN = 10006;
+    static final int VK_RS_LEFT = 10007;
+    static final int VK_RS_RIGHT = 10008;
+
+    /** Buttons listed on the Controls page, in display order. */
+    static final int[] STANDARD_BUTTONS = {
+        KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_BUTTON_B,
+        KeyEvent.KEYCODE_BUTTON_X, KeyEvent.KEYCODE_BUTTON_Y,
+        KeyEvent.KEYCODE_BUTTON_L1, KeyEvent.KEYCODE_BUTTON_R1,
+        KeyEvent.KEYCODE_BUTTON_L2, KeyEvent.KEYCODE_BUTTON_R2,
+        KeyEvent.KEYCODE_BUTTON_START, KeyEvent.KEYCODE_BUTTON_SELECT,
+        KeyEvent.KEYCODE_BUTTON_THUMBL, KeyEvent.KEYCODE_BUTTON_THUMBR,
+        KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN,
+        KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,
+        VK_LS_UP, VK_LS_DOWN, VK_LS_LEFT, VK_LS_RIGHT,
+        VK_RS_UP, VK_RS_DOWN, VK_RS_LEFT, VK_RS_RIGHT,
     };
+
+    private static final int[][] DEFAULT_MAP = {
+        {KeyEvent.KEYCODE_BUTTON_B, F_A},       // right face button
+        {KeyEvent.KEYCODE_BUTTON_A, F_B},       // bottom face button
+        {KeyEvent.KEYCODE_BUTTON_L1, F_L},
+        {KeyEvent.KEYCODE_BUTTON_R1, F_R},
+        {KeyEvent.KEYCODE_BUTTON_R2, F_FAST_HOLD},
+        {KeyEvent.KEYCODE_BUTTON_START, F_START},
+        {KeyEvent.KEYCODE_BUTTON_SELECT, F_SELECT},
+        {KeyEvent.KEYCODE_DPAD_UP, F_UP},
+        {KeyEvent.KEYCODE_DPAD_DOWN, F_DOWN},
+        {KeyEvent.KEYCODE_DPAD_LEFT, F_LEFT},
+        {KeyEvent.KEYCODE_DPAD_RIGHT, F_RIGHT},
+        {VK_LS_UP, F_UP},
+        {VK_LS_DOWN, F_DOWN},
+        {VK_LS_LEFT, F_LEFT},
+        {VK_LS_RIGHT, F_RIGHT},
+    };
+
+    // ---------------------------------------------------------------- speeds
 
     /** Fast-forward speeds; 0 means as fast as the device can go. */
     static final float[] SPEEDS = {1.5f, 2f, 3f, 4f, 6f, 8f, 0f};
     static final String[] SPEED_LABELS = {"1.5×", "2×", "3×", "4×", "6×", "8×", "Max"};
     static final int DEFAULT_SPEED = 3;
 
+    /** Turbo: frames per on/off cycle, and the matching presses per second. */
+    static final int[] TURBO_PERIODS = {8, 6, 4, 2};
+    static final String[] TURBO_LABELS = {"7.5 per second", "10 per second", "15 per second", "30 per second"};
+    static final int DEFAULT_TURBO = 1;
+
+    // ---------------------------------------------------------------- state
+
     private final SharedPreferences prefs;
-    final int[] keys = new int[ACTION_COUNT];
-    volatile int speedIndex = DEFAULT_SPEED;
-    volatile boolean enemyInfo = true;
+    private final Map<Integer, Integer> map = new LinkedHashMap<>();
+    private final List<Integer> extraButtons = new ArrayList<>();
+    volatile int speedIndex;
+    volatile int turboIndex;
+    volatile boolean enemyInfo;
 
     Settings(SharedPreferences prefs) {
         this.prefs = prefs;
-        for (int a = 0; a < ACTION_COUNT; a++) {
-            keys[a] = prefs.getInt("key_" + a, DEFAULT_KEYS[a]);
-        }
-        speedIndex = Math.max(0, Math.min(SPEEDS.length - 1, prefs.getInt("speed", DEFAULT_SPEED)));
+        speedIndex = clamp(prefs.getInt("speed", DEFAULT_SPEED), SPEEDS.length);
+        turboIndex = clamp(prefs.getInt("turbo", DEFAULT_TURBO), TURBO_PERIODS.length);
         enemyInfo = prefs.getBoolean("enemyInfo", true);
-    }
-
-    /** Returns the action mapped to a key code, or -1. */
-    int actionFor(int keyCode) {
-        if (keyCode == NONE) {
-            return -1;
-        }
-        for (int a = 0; a < ACTION_COUNT; a++) {
-            if (keys[a] == keyCode) {
-                return a;
+        String saved = prefs.getString("buttonMap", null);
+        if (saved == null) {
+            loadDefaults();
+        } else {
+            for (String pair : saved.split(",")) {
+                String[] kv = pair.split(":");
+                if (kv.length == 2) {
+                    try {
+                        int code = Integer.parseInt(kv[0]);
+                        int f = Integer.parseInt(kv[1]);
+                        if (f > F_NONE && f < FUNCTION_COUNT) {
+                            map.put(code, f);
+                        }
+                    } catch (NumberFormatException ignored) {
+                        // Skip a damaged entry.
+                    }
+                }
             }
         }
-        return -1;
-    }
-
-    /** Maps a button to an action. A button can only do one thing, so it's removed from any other action. */
-    void bind(int action, int keyCode) {
-        SharedPreferences.Editor ed = prefs.edit();
-        for (int a = 0; a < ACTION_COUNT; a++) {
-            if (a != action && keys[a] == keyCode) {
-                keys[a] = NONE;
-                ed.putInt("key_" + a, NONE);
+        String extras = prefs.getString("extraButtons", "");
+        for (String s : extras.split(",")) {
+            try {
+                if (!s.isEmpty()) {
+                    extraButtons.add(Integer.parseInt(s));
+                }
+            } catch (NumberFormatException ignored) {
+                // Skip a damaged entry.
             }
         }
-        keys[action] = keyCode;
-        ed.putInt("key_" + action, keyCode).apply();
     }
 
-    void resetControls() {
-        SharedPreferences.Editor ed = prefs.edit();
-        for (int a = 0; a < ACTION_COUNT; a++) {
-            keys[a] = DEFAULT_KEYS[a];
-            ed.remove("key_" + a);
+    private static int clamp(int v, int n) {
+        return Math.max(0, Math.min(n - 1, v));
+    }
+
+    private void loadDefaults() {
+        map.clear();
+        for (int[] kv : DEFAULT_MAP) {
+            map.put(kv[0], kv[1]);
         }
-        ed.apply();
+    }
+
+    synchronized int functionFor(int code) {
+        Integer f = map.get(code);
+        return f == null ? F_NONE : f;
+    }
+
+    synchronized void assign(int code, int function) {
+        if (function == F_NONE) {
+            map.remove(code);
+        } else {
+            map.put(code, function);
+        }
+        save();
+    }
+
+    synchronized void resetControls() {
+        loadDefaults();
+        extraButtons.clear();
+        prefs.edit().remove("extraButtons").apply();
+        save();
+    }
+
+    /** Adds a button that isn't in the standard list (a back paddle, for example). */
+    synchronized boolean addButtonIfNew(int code) {
+        for (int b : STANDARD_BUTTONS) {
+            if (b == code) {
+                return false;
+            }
+        }
+        if (extraButtons.contains(code)) {
+            return false;
+        }
+        extraButtons.add(code);
+        StringBuilder sb = new StringBuilder();
+        for (int b : extraButtons) {
+            if (sb.length() > 0) {
+                sb.append(',');
+            }
+            sb.append(b);
+        }
+        prefs.edit().putString("extraButtons", sb.toString()).apply();
+        return true;
+    }
+
+    synchronized int[] buttons() {
+        int[] out = new int[STANDARD_BUTTONS.length + extraButtons.size()];
+        System.arraycopy(STANDARD_BUTTONS, 0, out, 0, STANDARD_BUTTONS.length);
+        for (int i = 0; i < extraButtons.size(); i++) {
+            out[STANDARD_BUTTONS.length + i] = extraButtons.get(i);
+        }
+        return out;
+    }
+
+    /** Names of the buttons set to a function, e.g. "R2" or "R2 and Y". Empty if none. */
+    synchronized String buttonsFor(int function) {
+        List<String> names = new ArrayList<>();
+        for (int b : buttons()) {
+            if (functionFor(b) == function) {
+                names.add(buttonName(b));
+            }
+        }
+        if (names.isEmpty()) {
+            return "";
+        }
+        if (names.size() == 1) {
+            return names.get(0);
+        }
+        return String.join(", ", names.subList(0, names.size() - 1)) + " and " + names.get(names.size() - 1);
+    }
+
+    private void save() {
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry<Integer, Integer> e : map.entrySet()) {
+            if (sb.length() > 0) {
+                sb.append(',');
+            }
+            sb.append(e.getKey()).append(':').append(e.getValue());
+        }
+        prefs.edit().putString("buttonMap", sb.toString()).apply();
     }
 
     void setSpeed(int index) {
-        speedIndex = Math.max(0, Math.min(SPEEDS.length - 1, index));
+        speedIndex = clamp(index, SPEEDS.length);
         prefs.edit().putInt("speed", speedIndex).apply();
+    }
+
+    void cycleTurbo() {
+        turboIndex = (turboIndex + 1) % TURBO_PERIODS.length;
+        prefs.edit().putInt("turbo", turboIndex).apply();
     }
 
     void setEnemyInfo(boolean on) {
@@ -116,32 +272,29 @@ final class Settings {
         prefs.edit().putBoolean("enemyInfo", on).apply();
     }
 
-    String[] keyLabels() {
-        String[] out = new String[ACTION_COUNT];
-        for (int a = 0; a < ACTION_COUNT; a++) {
-            out[a] = keyName(keys[a]);
-        }
-        return out;
-    }
-
-    static String keyName(int keyCode) {
-        if (keyCode == NONE) {
-            return "Not set";
-        }
-        switch (keyCode) {
+    static String buttonName(int code) {
+        switch (code) {
+            case VK_LS_UP: return "Left stick up";
+            case VK_LS_DOWN: return "Left stick down";
+            case VK_LS_LEFT: return "Left stick left";
+            case VK_LS_RIGHT: return "Left stick right";
+            case VK_RS_UP: return "Right stick up";
+            case VK_RS_DOWN: return "Right stick down";
+            case VK_RS_LEFT: return "Right stick left";
+            case VK_RS_RIGHT: return "Right stick right";
             case KeyEvent.KEYCODE_DPAD_UP: return "D-pad up";
             case KeyEvent.KEYCODE_DPAD_DOWN: return "D-pad down";
             case KeyEvent.KEYCODE_DPAD_LEFT: return "D-pad left";
             case KeyEvent.KEYCODE_DPAD_RIGHT: return "D-pad right";
             case KeyEvent.KEYCODE_BUTTON_START: return "Start";
             case KeyEvent.KEYCODE_BUTTON_SELECT: return "Select";
-            case KeyEvent.KEYCODE_BUTTON_THUMBL: return "Left stick click";
-            case KeyEvent.KEYCODE_BUTTON_THUMBR: return "Right stick click";
+            case KeyEvent.KEYCODE_BUTTON_THUMBL: return "L3 (stick click)";
+            case KeyEvent.KEYCODE_BUTTON_THUMBR: return "R3 (stick click)";
             case KeyEvent.KEYCODE_BUTTON_MODE: return "Home";
             default:
                 break;
         }
-        String s = KeyEvent.keyCodeToString(keyCode);
+        String s = KeyEvent.keyCodeToString(code);
         if (s.startsWith("KEYCODE_")) {
             s = s.substring(8);
         }
