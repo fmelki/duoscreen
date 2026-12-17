@@ -1208,6 +1208,8 @@ public final class MainActivity extends Activity implements CompanionView.Listen
             int listLength;
             int lastCursor;
             int presses;
+            int aPresses;
+            int[] castList = new int[0];
             boolean done;
             private final byte[] list = new byte[64];
             private final byte[] cursorBytes = new byte[0x34];
@@ -1260,16 +1262,19 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                         if (index >= 0 && (matchesMember(shown) || tries >= partySize)) {
                             target = index;
                             listLength = shown.length;
+                            castList = shown;
                             presses = 0;
                             polls = 0;
                             phase = 4;
-                            return next();
+                            // The list shows up a few frames before the menu takes input: let it settle.
+                            wait = 8;
+                            return 0;
                         }
                         if (shown.length > 0 && tries < partySize * 2) {
                             tries++;
                             previous = shown;
                             polls = 0;
-                            press(Emulator.KEY_R, 0);
+                            press(Emulator.KEY_R, 8);
                         } else {
                             phase = 9; // couldn't find it: back out
                             downs = 4;
@@ -1329,9 +1334,29 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                         }
                         break;
                     case 8:
-                        press(Emulator.KEY_A, 10);
-                        phase = 5;
+                        press(Emulator.KEY_A, 0);
+                        aPresses++;
+                        polls = 0;
+                        phase = 10;
                         break;
+                    case 10: {
+                        // Confirm the menu took the A: the game clears its list when the Psynergy starts
+                        // (or when it asks who to heal). If the list is still up, press A again.
+                        int[] shown = readMenuList();
+                        if (!java.util.Arrays.equals(shown, castList)) {
+                            done = true;
+                            return 0;
+                        }
+                        if (polls++ < 12) {
+                            return 0;
+                        }
+                        if (aPresses < 4) {
+                            phase = 8;
+                            return next();
+                        }
+                        done = true;
+                        return 0;
+                    }
                     case 9:
                         if (downs > 0) {
                             downs--;
