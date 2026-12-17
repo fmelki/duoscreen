@@ -847,12 +847,8 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                 } else if (macro.busy() || castRequest != null) {
                     toast("Just a moment");
                 } else {
+                    // The Psynergy page stays open; Back returns to the main panel.
                     castRequest = new int[] {arg >>> 16, arg & 0xFFFF};
-                    // Go back to the main panel so the game screen is in view while it casts.
-                    CompanionView view = companion;
-                    if (view != null) {
-                        view.post(view::showMain);
-                    }
                 }
                 break;
             }
