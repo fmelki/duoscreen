@@ -16,6 +16,7 @@ import java.util.Set;
 final class GameState {
     // Memory map
     static final int FLAGS = 0x02000040;        // bit n set = character n is in the party
+    static final int BATTLE_FLAG = 0x0300130F;  // 1 while a battle is on screen, 0 otherwise
     static final int PC_BASE = 0x02000520;      // 8 character records
     static final int ENEMY_BASE = 0x020308C8;   // up to 5 enemy records, cleared after battle
     static final int QUEUE = 0x02030338;        // action queue, sorted by priority each round
@@ -92,12 +93,14 @@ final class GameState {
     /** Raw memory copied on the emulation thread. */
     static final class Raw {
         final byte[] flags = new byte[1];
+        final byte[] battle = new byte[1];
         final byte[] pcs = new byte[PCS * REC];
         final byte[] enemies = new byte[ENEMIES * REC];
         final byte[] queue = new byte[QUEUE_ENTRIES * QUEUE_STRIDE];
 
         void read() {
             Emulator.nativeReadMem(FLAGS, flags, flags.length);
+            Emulator.nativeReadMem(BATTLE_FLAG, battle, battle.length);
             Emulator.nativeReadMem(PC_BASE, pcs, pcs.length);
             Emulator.nativeReadMem(ENEMY_BASE, enemies, enemies.length);
             Emulator.nativeReadMem(QUEUE, queue, queue.length);
@@ -143,12 +146,16 @@ final class GameState {
             }
         }
 
+        // Outside battle the game reuses the enemy area for other things, so only read it in battle,
+        // and even then only trust records that look like real enemies.
         Fighter[] foes = new Fighter[ENEMIES];
-        for (int k = 0; k < ENEMIES; k++) {
-            Fighter f = readFighter(raw.enemies, k * REC, 0x80 + k, true);
-            if (!f.name.isEmpty() && f.maxHp > 0) {
-                foes[k] = f;
-                s.enemies.add(f);
+        if (raw.battle[0] != 0) {
+            for (int k = 0; k < ENEMIES; k++) {
+                Fighter f = readFighter(raw.enemies, k * REC, 0x80 + k, true);
+                if (plausibleEnemy(f)) {
+                    foes[k] = f;
+                    s.enemies.add(f);
+                }
             }
         }
         s.inBattle = !s.enemies.isEmpty();
@@ -241,6 +248,13 @@ final class GameState {
         }
         t.wasLocked = s.locked;
         return s;
+    }
+
+    private static boolean plausibleEnemy(Fighter f) {
+        return !f.name.isEmpty() && Character.isLetter(f.name.charAt(0))
+                && f.level >= 1 && f.level <= 99
+                && f.maxHp > 0 && f.hp <= f.maxHp
+                && f.agl < 10000;
     }
 
     private static Fighter lookup(int id, Fighter[] pcs, Fighter[] foes) {
