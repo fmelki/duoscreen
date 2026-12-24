@@ -11,15 +11,12 @@ import java.util.Set;
 
 /**
  * Reads party, enemy and turn-order data out of the running game's memory.
- * Addresses were mapped and checked against the user's own ROM in a test harness.
+ * Addresses that differ between the two games come from {@link GameProfile}.
  */
 final class GameState {
     // Memory map
     static final int FLAGS = 0x02000040;        // bit n set = character n is in the party
-    static final int BATTLE_FLAG = 0x0300130F;  // 1 while a battle is on screen, 0 otherwise
-    static final int PC_BASE = 0x02000520;      // 8 character records
-    static final int ENEMY_BASE = 0x020308C8;   // up to 5 enemy records, cleared after battle
-    static final int QUEUE = 0x02030338;        // action queue, sorted by priority each round
+    static final int DISPCNT = 0x04000000;      // screen mode: battles use mode 1, the field modes 0 and 2
     static final int REC = 0x14C;               // record size (party and enemies share a layout)
     static final int PCS = 8;
     static final int ENEMIES = 5;
@@ -42,25 +39,6 @@ final class GameState {
     static final int R_DJINN_SET = 0x108;  // 4 x u32 bitfields
     static final int R_PSYNERGY = 0x58;    // 32 x u32: ability ID in the low bits (0x8000 = from the class)
     static final int PSY_SLOTS = 32;
-
-    /** Field menu list the game builds when you pick a character's Psynergy (u16 IDs, 0-terminated). */
-    static final int MENU_PSY_LIST = 0x03002944;
-    /** Start of the Psynergy list's cursor position (copies at +0x00, +0x28 and +0x30). */
-    static final int MENU_CURSOR = 0x03007DE4;
-    /** Where ability names start among the ROM's strings (ability n's name is string base + n). */
-    static final int ABILITY_NAME_BASE = 679;
-
-    /** Ability IDs the game lets you use outside battle (found by probing its own field menu). */
-    static final BitSet FIELD_PSYNERGY = new BitSet();
-    static {
-        int[] ids = {12, 18, 19, 20, 24, 33, 78, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99,
-            101, 131, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150,
-            151, 152, 153, 154, 155, 156, 157, 185, 250, 251, 252, 253, 254, 255, 256, 258, 259, 260, 261, 262,
-            263, 264, 265, 266, 270, 731, 734};
-        for (int id : ids) {
-            FIELD_PSYNERGY.set(id);
-        }
-    }
 
     /** Ability names read from the ROM, filled in on the emulation thread. */
     static final Map<Integer, String> PSY_NAMES = new ConcurrentHashMap<>();
@@ -93,17 +71,25 @@ final class GameState {
     /** Raw memory copied on the emulation thread. */
     static final class Raw {
         final byte[] flags = new byte[1];
+        final GameProfile game;
         final byte[] battle = new byte[1];
         final byte[] pcs = new byte[PCS * REC];
         final byte[] enemies = new byte[ENEMIES * REC];
         final byte[] queue = new byte[QUEUE_ENTRIES * QUEUE_STRIDE];
 
+        Raw(GameProfile game) {
+            this.game = game;
+        }
+
         void read() {
+            if (!game.supported()) {
+                return;
+            }
             Emulator.nativeReadMem(FLAGS, flags, flags.length);
-            Emulator.nativeReadMem(BATTLE_FLAG, battle, battle.length);
-            Emulator.nativeReadMem(PC_BASE, pcs, pcs.length);
-            Emulator.nativeReadMem(ENEMY_BASE, enemies, enemies.length);
-            Emulator.nativeReadMem(QUEUE, queue, queue.length);
+            Emulator.nativeReadMem(game.battleFlag != 0 ? game.battleFlag : DISPCNT, battle, battle.length);
+            Emulator.nativeReadMem(game.pcBase, pcs, pcs.length);
+            Emulator.nativeReadMem(game.enemyBase, enemies, enemies.length);
+            Emulator.nativeReadMem(game.queue, queue, queue.length);
         }
     }
 
@@ -113,8 +99,17 @@ final class GameState {
         int[] roundIds = new int[0];
         int[] roundPrios = new int[0];
         final Set<Integer> battleParty = new LinkedHashSet<>();
+        // For games without a known battle flag
+        boolean battle;
+        int streak;
 
         void reset() {
+            battle = false;
+            streak = 0;
+            endBattle();
+        }
+
+        void endBattle() {
             wasLocked = false;
             roundIds = new int[0];
             roundPrios = new int[0];
@@ -127,15 +122,20 @@ final class GameState {
     boolean inBattle;
     boolean locked;
     boolean anyDjinn;
+    boolean supported;
 
     static GameState parse(Raw raw, Tracker t) {
         GameState s = new GameState();
+        s.supported = raw.game.supported();
+        if (!s.supported) {
+            return s;
+        }
         int mask = raw.flags[0] & 0xFF;
 
         Fighter[] pcs = new Fighter[PCS];
         List<Fighter> members = new ArrayList<>();
         for (int i = 0; i < PCS; i++) {
-            pcs[i] = readFighter(raw.pcs, i * REC, i, false);
+            pcs[i] = readFighter(raw.pcs, i * REC, i, false, raw.game.field);
             if ((mask & (1 << i)) != 0) {
                 members.add(pcs[i]);
                 for (int e = 0; e < 4; e++) {
@@ -149,19 +149,35 @@ final class GameState {
         // Outside battle the game reuses the enemy area for other things, so only read it in battle,
         // and even then only trust records that look like real enemies.
         Fighter[] foes = new Fighter[ENEMIES];
-        if (raw.battle[0] != 0) {
+        boolean flagged = raw.game.battleFlag != 0;
+        boolean battleScreen = flagged ? raw.battle[0] != 0 : (raw.battle[0] & 7) == 1;
+        if (battleScreen || t.battle) {
             for (int k = 0; k < ENEMIES; k++) {
-                Fighter f = readFighter(raw.enemies, k * REC, 0x80 + k, true);
+                Fighter f = readFighter(raw.enemies, k * REC, 0x80 + k, true, raw.game.field);
                 if (plausibleEnemy(f)) {
                     foes[k] = f;
                     s.enemies.add(f);
                 }
             }
         }
+        if (!flagged) {
+            // No flag to go by: take a battle screen with believable enemies on it, twice in a row, as the
+            // start, and wait for the battle screen to stay away for about a second before calling it over.
+            boolean looksLikeBattle = battleScreen && !s.enemies.isEmpty();
+            if (looksLikeBattle == t.battle) {
+                t.streak = 0;
+            } else if (++t.streak >= (t.battle && !s.enemies.isEmpty() ? 10 : 2)) {
+                t.battle = looksLikeBattle;
+                t.streak = 0;
+            }
+            if (!t.battle) {
+                s.enemies.clear();
+            }
+        }
         s.inBattle = !s.enemies.isEmpty();
 
         if (!s.inBattle) {
-            t.reset();
+            t.endBattle();
             s.party.addAll(members);
             return s;
         }
@@ -267,7 +283,7 @@ final class GameState {
         return null;
     }
 
-    private static Fighter readFighter(byte[] b, int o, int id, boolean enemy) {
+    private static Fighter readFighter(byte[] b, int o, int id, boolean enemy, BitSet field) {
         Fighter f = new Fighter();
         f.id = id;
         f.enemy = enemy;
@@ -301,7 +317,7 @@ final class GameState {
             int count = 0;
             for (int k = 0; k < PSY_SLOTS; k++) {
                 int ability = u32(b, o + R_PSYNERGY + 4 * k) & 0x3FF;
-                if (ability != 0 && FIELD_PSYNERGY.get(ability)) {
+                if (ability != 0 && field.get(ability)) {
                     tmp[count++] = ability;
                 }
             }

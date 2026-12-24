@@ -9,10 +9,11 @@ import android.graphics.Rect;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 
-/** Top screen: draws the 240x160 game frame scaled to fit, with crisp pixels. */
+/** Draws the game frame scaled to fit, with crisp pixels. Shows the wide picture only where it fits. */
 final class GameView extends SurfaceView implements SurfaceHolder.Callback {
     private final Object lock = new Object();
     private final Paint paint = new Paint();
+    private final Rect src = new Rect();
     private final Rect dst = new Rect();
     private boolean ready;
 
@@ -65,14 +66,25 @@ final class GameView extends SurfaceView implements SurfaceHolder.Callback {
             try {
                 int w = c.getWidth();
                 int h = c.getHeight();
-                float scale = Math.min(w / (float) Emulator.WIDTH, h / (float) Emulator.HEIGHT);
-                int dw = Math.round(Emulator.WIDTH * scale);
+                int fw = frame.getWidth();
+                float scale = Math.min(w / (float) fw, h / (float) Emulator.HEIGHT);
+                if (fw > Emulator.WIDTH) {
+                    // On a squarer screen the extra width would shrink the picture: show the usual part instead.
+                    float normal = Math.min(w / (float) Emulator.WIDTH, h / (float) Emulator.HEIGHT);
+                    if (scale < normal * 0.97f) {
+                        scale = normal;
+                        fw = Emulator.WIDTH;
+                    }
+                }
+                int side = (frame.getWidth() - fw) / 2;
+                src.set(side, 0, side + fw, Emulator.HEIGHT);
+                int dw = Math.round(fw * scale);
                 int dh = Math.round(Emulator.HEIGHT * scale);
                 int x = (w - dw) / 2;
                 int y = (h - dh) / 2;
                 dst.set(x, y, x + dw, y + dh);
                 c.drawColor(Color.BLACK);
-                c.drawBitmap(frame, null, dst, paint);
+                c.drawBitmap(frame, src, dst, paint);
             } finally {
                 holder.unlockCanvasAndPost(c);
             }

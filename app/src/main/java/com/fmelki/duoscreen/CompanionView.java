@@ -46,6 +46,10 @@ final class CompanionView extends View {
     static final int A_EXPORT_SAVE = 32;
     static final int A_TRANSFER = 33;
     static final int A_CAST = 34;           // arg: (party member id << 16) | ability id
+    static final int A_GAME = 35;           // arg: index in the game list
+    static final int A_ADD_GAME = 36;
+    static final int A_WIDE = 37;
+    static final int A_NO_SLOWDOWN = 38;
     static final int NO_BUTTON = Integer.MIN_VALUE;
     private static final int T_PAGE = 30;   // tab press, handled here
 
@@ -55,6 +59,7 @@ final class CompanionView extends View {
     static final int PAGE_SPEED = 3;
     static final int PAGE_SCREENS = 4;
     static final int PAGE_PSYNERGY = 5;
+    static final int PAGE_GAMES = 6;
 
     static final int SLOTS = 6; // slot 0 is the quick-save slot
 
@@ -133,6 +138,14 @@ final class CompanionView extends View {
     private Slot[] slots = new Slot[SLOTS];
     private int speedPercent;
     private int page = PAGE_MAIN;
+    private boolean wide;
+    private boolean noSlowdown;
+    private String[] gameNames = new String[0];
+    private int gamePlaying = -1;
+    // Where to go back to when the battle ends
+    private boolean battleShown;
+    private int pageBeforeBattle = PAGE_MAIN;
+    private float scrollBeforeBattle;
     private int confirmSlot = -1;
     private long confirmUntil;
     private Btn pressed;
@@ -156,6 +169,57 @@ final class CompanionView extends View {
 
     void setState(GameState s) {
         state = s;
+        boolean battle = s != null && s.inBattle;
+        if (battle && !battleShown) {
+            // A battle started: bring up the battle view, whatever was open.
+            battleShown = true;
+            pageBeforeBattle = page;
+            scrollBeforeBattle = scrollY;
+            goTo(PAGE_MAIN, 0);
+        } else if (!battle && battleShown && s != null) {
+            battleShown = false;
+            goTo(pageBeforeBattle, scrollBeforeBattle);
+        }
+        invalidate();
+    }
+
+    private void goTo(int newPage, float scroll) {
+        scrollY = scroll;
+        if (page == newPage) {
+            return;
+        }
+        page = newPage;
+        pressed = null;
+        dragging = false;
+        confirmSlot = -1;
+        if (listener != null) {
+            listener.onAction(A_PAGE, page);
+        }
+    }
+
+    /** The open page and the one to return to after a battle, for carrying over to a new panel. */
+    int[] pages() {
+        return new int[] {page, battleShown ? 1 : 0, pageBeforeBattle, (int) scrollY, (int) scrollBeforeBattle};
+    }
+
+    void restorePages(int[] p) {
+        page = p[0];
+        battleShown = p[1] != 0;
+        pageBeforeBattle = p[2];
+        scrollY = p[3];
+        scrollBeforeBattle = p[4];
+        invalidate();
+    }
+
+    void setPicture(boolean isWide, boolean isNoSlowdown) {
+        wide = isWide;
+        noSlowdown = isNoSlowdown;
+        invalidate();
+    }
+
+    void setGames(String[] names, int playing) {
+        gameNames = names;
+        gamePlaying = playing;
         invalidate();
     }
 
@@ -235,6 +299,9 @@ final class CompanionView extends View {
             case PAGE_SCREENS:
                 drawScreensPage(c, w, h, pad);
                 break;
+            case PAGE_GAMES:
+                drawGames(c, w, h, pad);
+                break;
             case PAGE_PSYNERGY:
                 drawPsynergyPage(c, w, h, pad);
                 break;
@@ -261,7 +328,8 @@ final class CompanionView extends View {
         Btn settings = new Btn(T_PAGE, PAGE_STATES, "Settings", null, 0);
         Btn enemies = new Btn(A_ENEMY_INFO, 0, enemyInfo ? "Enemies: on" : "Enemies: off", null, enemyInfo ? 1 : 0);
         if (battle) {
-            rows.add(row(fast, new Btn(A_QUICK_SAVE, 0, "Quick save", null, 0), enemies, settings));
+            rows.add(quickRow());
+            rows.add(row(enemies, settings));
         } else {
             rows.add(row(new Btn(T_PAGE, PAGE_PSYNERGY, "Psynergy", null, 0), new Btn(A_DJINN, 0, "Djinn", null, 0),
                     new Btn(A_ITEMS, 0, "Items", null, 0), new Btn(A_STATUS, 0, "Status", null, 0)));
@@ -272,11 +340,20 @@ final class CompanionView extends View {
         float top = layoutRowsFromBottom(rows, w, h, pad, 46 * dp);
         if (s == null) {
             centerText(c, "Starting…", w / 2, top / 2, 16, TEXT_2);
+        } else if (!s.supported) {
+            centerText(c, "Party and battle info works in the Golden Sun games", w / 2, top / 2, 14, TEXT_2);
         } else if (battle) {
             drawBattle(c, s, pad, w - pad, pad, top - pad);
         } else {
             drawField(c, s, pad, w - pad, pad, top - pad);
         }
+    }
+
+    /** Fast forward and the quick save, kept in the same place on every playing screen. */
+    private List<Btn> quickRow() {
+        return row(new Btn(A_FAST, 0, fastLabel(), null, fastOn ? 1 : 0),
+                new Btn(A_QUICK_SAVE, 0, "Quick save", null, 0),
+                new Btn(A_QUICK_LOAD, 0, "Quick load", null, slots[0].exists ? 0 : 3));
     }
 
     /** Tabs across the top of the settings pages. Returns the y below them. */
@@ -286,6 +363,7 @@ final class CompanionView extends View {
                 new Btn(T_PAGE, PAGE_CONTROLS, "Controls", null, page == PAGE_CONTROLS ? 1 : 0),
                 new Btn(T_PAGE, PAGE_SPEED, "Speed", null, page == PAGE_SPEED ? 1 : 0),
                 new Btn(T_PAGE, PAGE_SCREENS, "Screens", null, page == PAGE_SCREENS ? 1 : 0),
+                new Btn(T_PAGE, PAGE_GAMES, "Games", null, page == PAGE_GAMES ? 1 : 0),
                 new Btn(T_PAGE, PAGE_MAIN, "Back", null, 0));
         layoutRow(r, pad, w - pad, pad, 42 * dp);
         return pad + 42 * dp + 10 * dp;
@@ -495,6 +573,8 @@ final class CompanionView extends View {
         layoutRow(row(new Btn(T_PAGE, PAGE_MAIN, "Back", null, 0),
                 new Btn(A_PSYNERGY, 0, "Game's Psynergy menu", null, 0)), pad, w - pad, pad, bh);
         float top = pad + bh + 8 * dp;
+        float quickTop = h - pad - 46 * dp;
+        layoutRow(quickRow(), pad, w - pad, quickTop, 46 * dp);
         GameState s = state;
         if (s == null || s.inBattle) {
             centerText(c, s == null ? "Starting…" : "Field Psynergy works outside battle",
@@ -507,7 +587,7 @@ final class CompanionView extends View {
                 pad, w - pad, top + 10 * dp, 15 * dp) + 10 * dp;
 
         listTop = top;
-        listBottom = h - pad;
+        listBottom = quickTop - 8 * dp;
         float gap = 6 * dp;
         float rh = 42 * dp;
         float headH = 26 * dp;
@@ -571,36 +651,70 @@ final class CompanionView extends View {
         }
     }
 
-    private void drawScreensPage(Canvas c, float w, float h, float pad) {
-        float top = drawTabs(w, pad) + 8 * dp;
-        float bh = 48 * dp;
-
-        layoutRow(row(new Btn(A_SWAP, 0, "Swap screens", null, swapped ? 1 : 0)), pad, w - pad, top, bh);
-        top += bh + 18 * dp;
-        text.setTextSize(13 * dp);
+    private void drawGames(Canvas c, float w, float h, float pad) {
+        float top = drawTabs(w, pad);
+        text.setTextSize(12 * dp);
         text.setColor(TEXT_2);
+        top = wrapText(c, "Each game keeps its own save and save states. Save in the game before you switch.",
+                pad, w - pad, top + 8 * dp, 15 * dp) + 10 * dp;
+        float bh = 44 * dp;
+        float gap = 6 * dp;
+        float addTop = h - pad - bh;
+        layoutRow(row(new Btn(A_ADD_GAME, 0, "Add a game (.gba or .zip)", null, 0)), pad, w - pad, addTop, bh);
+
+        listTop = top;
+        listBottom = addTop - gap;
+        float content = gameNames.length * (bh + gap) - gap;
+        float maxScroll = Math.max(0, content - (listBottom - listTop));
+        scrollY = Math.max(0, Math.min(maxScroll, scrollY));
+        c.save();
+        c.clipRect(0, listTop, w, listBottom);
+        for (int i = 0; i < gameNames.length; i++) {
+            float y = listTop + i * (bh + gap) - scrollY;
+            Btn b = new Btn(A_GAME, i, gameNames[i], i == gamePlaying ? "Playing now" : "Tap to play",
+                    i == gamePlaying ? 1 : 0);
+            b.inList = true;
+            b.rect.set(pad, y, w - pad, y + bh);
+            buttons.add(b);
+            drawButton(c, b);
+        }
+        c.restore();
+    }
+
+    private void drawScreensPage(Canvas c, float w, float h, float pad) {
+        float top = drawTabs(w, pad);
         String swapHelp = swapped
                 ? "The game is on the bottom screen. Tap to put it back on top."
                 : "Puts the game on the bottom screen and this panel on top.";
         if (!swapButtons.isEmpty()) {
             swapHelp += " Shortcut: " + swapButtons + ".";
         }
-        top = wrapText(c, swapHelp, pad, w - pad, top, 18 * dp) + 22 * dp;
-
-        layoutRow(row(new Btn(A_PANEL_OFF, 0, "Turn off this panel", null, 0)), pad, w - pad, top, bh);
-        top += bh + 18 * dp;
-        text.setTextSize(13 * dp);
-        text.setColor(TEXT_2);
         String panelHelp = "Frees the bottom screen for another app while you keep playing on top"
                 + (swapped ? " (the game moves back to the top screen)" : "")
                 + ". To bring this panel back, press "
                 + (panelButtons.isEmpty() ? "Back" : panelButtons + " or Back") + ".";
-        top = wrapText(c, panelHelp, pad, w - pad, top, 18 * dp) + 22 * dp;
+
+        top = option(c, w, pad, top,
+                "Widescreen shows more of the Golden Sun games at the sides (black sides in other games). "
+                        + "No slowdown keeps big spells and summons smooth.",
+                new Btn(A_WIDE, 0, wide ? "Widescreen: on" : "Widescreen: off", null, wide ? 1 : 0),
+                new Btn(A_NO_SLOWDOWN, 0, noSlowdown ? "No slowdown: on" : "No slowdown: off", null,
+                        noSlowdown ? 1 : 0));
+        top = option(c, w, pad, top, swapHelp, new Btn(A_SWAP, 0, "Swap screens", null, swapped ? 1 : 0));
+        top = option(c, w, pad, top, panelHelp, new Btn(A_PANEL_OFF, 0, "Turn off this panel", null, 0));
 
         text.setTextSize(12 * dp);
         text.setColor(TEXT_3);
         wrapText(c, "If the controller stops reaching the game after you use another app, tap the game screen once.",
-                pad, w - pad, top, 16 * dp);
+                pad, w - pad, top + 6 * dp, 15 * dp);
+    }
+
+    /** A row of buttons with an explanation under it. Returns the y below them. */
+    private float option(Canvas c, float w, float pad, float top, String help, Btn... b) {
+        layoutRow(row(b), pad, w - pad, top, 42 * dp);
+        text.setTextSize(12 * dp);
+        text.setColor(TEXT_2);
+        return wrapText(c, help, pad, w - pad, top + 58 * dp, 15 * dp) + 14 * dp;
     }
 
     private float layoutRowsFromBottom(List<List<Btn>> rows, float w, float h, float pad, float bh) {
@@ -1030,7 +1144,7 @@ final class CompanionView extends View {
     }
 
     private boolean listVisible() {
-        return (page == PAGE_CONTROLS && ctlSelected == NO_BUTTON) || page == PAGE_PSYNERGY;
+        return (page == PAGE_CONTROLS && ctlSelected == NO_BUTTON) || page == PAGE_PSYNERGY || page == PAGE_GAMES;
     }
 
     private Btn hit(float x, float y) {

@@ -42,13 +42,20 @@ public final class MainActivity extends Activity implements CompanionView.Listen
     private static final int CMD_LINK_OPEN = 4;
     private static final int CMD_LINK_CLOSE = 5;
     private static final int CMD_EXPORT = 6;
+    private static final int CMD_VIDEO = 7;
     private static final int CMD_SAVE = 1;
     private static final int CMD_LOAD = 2;
     private static final double GBA_FPS = 59.7275;
+    /** How much faster the game's processor runs with "No slowdown" on. */
+    private static final int CPU_BOOST = 4;
 
     private File romFile;
     private File saveFile;
     private Settings settings;
+    private GameLibrary library;
+    private GameLibrary.Game game;
+    private volatile GameProfile profile = GameProfile.forCode(null);
+    private java.util.List<GameLibrary.Game> games = new java.util.ArrayList<>();
 
     private volatile GameView gameView;
     private Display secondDisplay;
@@ -72,7 +79,8 @@ public final class MainActivity extends Activity implements CompanionView.Listen
 
     // Shared frame between the emulation and drawing threads
     private final Object frameLock = new Object();
-    private final int[] sharedPixels = new int[Emulator.WIDTH * Emulator.HEIGHT];
+    private final int[] sharedPixels = new int[Emulator.WIDE_WIDTH * Emulator.HEIGHT];
+    private int sharedWidth = Emulator.WIDTH;
     private final int[] sharedPeerPixels = new int[Emulator.WIDTH * Emulator.HEIGHT];
     private boolean frameReady;
     private boolean peerReady;
@@ -103,20 +111,67 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         settings = new Settings(getSharedPreferences("duoscreen", MODE_PRIVATE));
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
-        romFile = new File(getFilesDir(), "game.gba");
-        saveFile = new File(getFilesDir(), "game.sav");
         gs1Rom = new File(getFilesDir(), "gs1.gba");
         gs1Save = new File(getFilesDir(), "gs1.sav");
 
-        if (romFile.exists()) {
-            startGame();
+        library = new GameLibrary(getFilesDir(), getCacheDir());
+        android.content.SharedPreferences prefs = getSharedPreferences("duoscreen", MODE_PRIVATE);
+        GameLibrary.Game first = library.migrate(getFilesDir(), prefs.getString("romName", "Golden Sun.gba"));
+        Uri sent = savedInstanceState == null ? sentGame(getIntent()) : null;
+        if (sent != null) {
+            GameLibrary.Game g = library.add(getContentResolver(), sent);
+            if (g != null) {
+                first = g;
+            } else {
+                toast("DuoScreen couldn't open the game that app sent");
+            }
+        }
+        if (first == null) {
+            first = library.open(prefs.getString("lastGame", null));
+        }
+        if (first == null && !library.list().isEmpty()) {
+            first = library.list().get(0);
+        }
+        if (first != null) {
+            startGame(first);
         } else {
             Toast.makeText(this, "Choose your .gba file", Toast.LENGTH_LONG).show();
-            Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-            pick.addCategory(Intent.CATEGORY_OPENABLE);
-            pick.setType("*/*");
-            startActivityForResult(pick, REQ_ROM);
+            pickFile(REQ_ROM);
         }
+    }
+
+    /** A frontend asked for a game while DuoScreen was already open. */
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        Uri sent = sentGame(intent);
+        if (sent == null) {
+            return;
+        }
+        long before = game != null ? game.rom.lastModified() : 0;
+        GameLibrary.Game g = library.add(getContentResolver(), sent);
+        if (g == null) {
+            toast("DuoScreen couldn't open the game that app sent");
+        } else if (game == null || !g.key.equals(game.key) || g.rom.lastModified() != before) {
+            startGame(g);
+        }
+    }
+
+    /** The game another app asked us to open: the intent's address, or one passed as an extra. */
+    private static Uri sentGame(Intent intent) {
+        if (intent == null || (intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) {
+            return null;
+        }
+        if (intent.getData() != null) {
+            return intent.getData();
+        }
+        for (String key : new String[] {"rom_uri", "uri", "rom", "ROM", "path"}) {
+            String v = intent.getStringExtra(key);
+            if (v != null && !v.isEmpty()) {
+                return v.startsWith("/") ? Uri.fromFile(new File(v)) : Uri.parse(v);
+            }
+        }
+        return null;
     }
 
     @Override
@@ -162,25 +217,16 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         if (requestCode != REQ_ROM) {
             return;
         }
-        if (resultCode == RESULT_OK && data != null && data.getData() != null && copyRom(data.getData())) {
-            startGame();
-        } else {
+        GameLibrary.Game g = resultCode == RESULT_OK && data != null && data.getData() != null
+                ? library.add(getContentResolver(), data.getData()) : null;
+        if (g != null) {
+            startGame(g);
+        } else if (game == null) {
             Toast.makeText(this, "DuoScreen needs a .gba file to start", Toast.LENGTH_LONG).show();
             finish();
+        } else if (resultCode == RESULT_OK) {
+            toast("That doesn't look like a GBA game");
         }
-    }
-
-    private boolean copyRom(Uri uri) {
-        // Remember the file's name so exported saves can match it (RetroArch pairs saves by name).
-        try (android.database.Cursor c = getContentResolver().query(uri,
-                new String[] {android.provider.OpenableColumns.DISPLAY_NAME}, null, null, null)) {
-            if (c != null && c.moveToFirst()) {
-                getSharedPreferences("duoscreen", MODE_PRIVATE).edit().putString("romName", c.getString(0)).apply();
-            }
-        } catch (RuntimeException ignored) {
-            // The name is only a convenience.
-        }
-        return copyTo(uri, romFile);
     }
 
     private void pickFile(int request) {
@@ -191,13 +237,10 @@ public final class MainActivity extends Activity implements CompanionView.Listen
     }
 
     private void exportSave() {
-        String name = getSharedPreferences("duoscreen", MODE_PRIVATE).getString("romName", "DuoScreen.gba");
-        int dot = name.lastIndexOf('.');
-        String base = dot > 0 ? name.substring(0, dot) : name;
         Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
         i.setType("application/octet-stream");
-        i.putExtra(Intent.EXTRA_TITLE, base + ".srm");
+        i.putExtra(Intent.EXTRA_TITLE, game.name + ".srm");
         startActivityForResult(i, REQ_EXPORT);
     }
 
@@ -219,14 +262,40 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         }
     }
 
-    private void startGame() {
-        secondDisplay = findSecondDisplay();
-        applyScreens(settings.screens, false);
-        hideSystemBars();
-        vsync = new VsyncClock();
-        vsync.start();
-        render = new RenderThread();
-        render.start();
+    /** Opens a game, closing the one that's running. UI thread. */
+    private void startGame(GameLibrary.Game g) {
+        boolean first = emu == null;
+        if (!first) {
+            emu.shutdown();
+            releaseAll();
+            macro.clear();
+            commands.clear();
+            castRequest = null;
+            latest = null;
+            if (linkMode) {
+                linkMode = false;
+                leaveTransferScreens();
+            }
+        }
+        game = g;
+        romFile = g.rom;
+        saveFile = g.save;
+        profile = GameProfile.forCode(GameProfile.readCode(g.rom));
+        GameState.PSY_NAMES.clear();
+        games = library.list();
+        getSharedPreferences("duoscreen", MODE_PRIVATE).edit().putString("lastGame", g.key).apply();
+        if (first) {
+            secondDisplay = findSecondDisplay();
+            applyScreens(settings.screens, false);
+            hideSystemBars();
+            vsync = new VsyncClock();
+            vsync.start();
+            render = new RenderThread();
+            render.start();
+        } else {
+            refreshCompanion();
+            refreshSlots();
+        }
         emu = new EmuThread();
         emu.start();
     }
@@ -240,6 +309,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
             return;
         }
         releaseAll();
+        rememberPanel();
         if (presentation != null) {
             presentation.dismiss();
             presentation = null;
@@ -370,6 +440,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
     /** Game on the main screen, linked first game on the other. UI thread. */
     private void showTransferScreens() {
         releaseAll();
+        rememberPanel();
         if (presentation != null) {
             presentation.dismiss();
             presentation = null;
@@ -441,8 +512,24 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         applyScreens(settings.screens, false);
     }
 
+    private int[] panelPages;
+
+    /** Keeps the panel on the same page when it moves to another screen. */
+    private void rememberPanel() {
+        if (companion != null) {
+            panelPages = companion.pages();
+        }
+    }
+
     void attachCompanion(CompanionView view) {
+        if (companion != null && companion != view) {
+            rememberPanel();
+        }
         companion = view;
+        if (panelPages != null) {
+            view.restorePages(panelPages);
+            panelPages = null;
+        }
         view.setListener(this);
         refreshCompanion();
         refreshSlots();
@@ -458,6 +545,16 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         }
         view.setToggles(fastToggle, settings.enemyInfo);
         view.setSpeedIndex(settings.speedIndex);
+        view.setPicture(settings.wide, settings.noSlowdown);
+        String[] gameNames = new String[games.size()];
+        int playing = -1;
+        for (int i = 0; i < gameNames.length; i++) {
+            gameNames[i] = games.get(i).name;
+            if (game != null && games.get(i).key.equals(game.key)) {
+                playing = i;
+            }
+        }
+        view.setGames(gameNames, playing);
         int[] codes = settings.buttons();
         String[] names = new String[codes.length];
         int[] funcs = new int[codes.length];
@@ -474,11 +571,11 @@ public final class MainActivity extends Activity implements CompanionView.Listen
     // ---------------------------------------------------------------- save states
 
     private File slotFile(int slot) {
-        return new File(getFilesDir(), slot == 0 ? "quick.ss" : "slot" + slot + ".ss");
+        return new File(game.dir, slot == 0 ? "quick.ss" : "slot" + slot + ".ss");
     }
 
     private File thumbFile(int slot) {
-        return new File(getFilesDir(), slot == 0 ? "quick.png" : "slot" + slot + ".png");
+        return new File(game.dir, slot == 0 ? "quick.png" : "slot" + slot + ".png");
     }
 
     private static String slotName(int slot) {
@@ -852,7 +949,27 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                 }
                 break;
             }
+            case CompanionView.A_GAME:
+                if (arg >= 0 && arg < games.size() && (game == null || !games.get(arg).key.equals(game.key))) {
+                    startGame(games.get(arg));
+                }
+                break;
+            case CompanionView.A_ADD_GAME:
+                pickFile(REQ_ROM);
+                break;
+            case CompanionView.A_WIDE:
+                settings.setWide(!settings.wide);
+                commands.add(new int[] {CMD_VIDEO, 0});
+                break;
+            case CompanionView.A_NO_SLOWDOWN:
+                settings.setNoSlowdown(!settings.noSlowdown);
+                commands.add(new int[] {CMD_VIDEO, 0});
+                break;
             case CompanionView.A_TRANSFER:
+                if (profile.kind != GameProfile.LOST_AGE) {
+                    toast("Open The Lost Age first, then transfer into it");
+                    break;
+                }
                 Toast.makeText(this, "Choose your Golden Sun 1 .gba file", Toast.LENGTH_LONG).show();
                 pickFile(REQ_GS1_ROM);
                 break;
@@ -882,6 +999,10 @@ public final class MainActivity extends Activity implements CompanionView.Listen
 
     /** Opens one of the game's field menus by pressing the buttons for you. */
     private void openMenu(int f) {
+        if (!profile.supported()) {
+            toast("The menu shortcuts work in the Golden Sun games");
+            return;
+        }
         GameState s = latest;
         boolean battle = s != null && s.inBattle;
         if (f == Settings.F_MENU_DJINN && s != null && !s.anyDjinn) {
@@ -957,13 +1078,15 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         @Override
         public void run() {
             Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY);
-            int[] pixels = new int[Emulator.WIDTH * Emulator.HEIGHT];
+            int[] pixels = new int[Emulator.WIDE_WIDTH * Emulator.HEIGHT];
             int[] peerPixels = new int[Emulator.WIDTH * Emulator.HEIGHT];
-            Bitmap frame = Bitmap.createBitmap(Emulator.WIDTH, Emulator.HEIGHT, Bitmap.Config.ARGB_8888);
+            Bitmap wideFrame = Bitmap.createBitmap(Emulator.WIDE_WIDTH, Emulator.HEIGHT, Bitmap.Config.ARGB_8888);
+            Bitmap normalFrame = Bitmap.createBitmap(Emulator.WIDTH, Emulator.HEIGHT, Bitmap.Config.ARGB_8888);
             Bitmap peerFrame = Bitmap.createBitmap(Emulator.WIDTH, Emulator.HEIGHT, Bitmap.Config.ARGB_8888);
             while (running) {
                 boolean gotMain;
                 boolean gotPeer;
+                int width;
                 synchronized (frameLock) {
                     while (!frameReady && !peerReady && running) {
                         try {
@@ -976,6 +1099,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                         return;
                     }
                     gotMain = frameReady;
+                    width = sharedWidth;
                     gotPeer = peerReady;
                     if (gotMain) {
                         System.arraycopy(sharedPixels, 0, pixels, 0, pixels.length);
@@ -987,7 +1111,8 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                     peerReady = false;
                 }
                 if (gotMain) {
-                    frame.setPixels(pixels, 0, Emulator.WIDTH, 0, 0, Emulator.WIDTH, Emulator.HEIGHT);
+                    Bitmap frame = width == Emulator.WIDE_WIDTH ? wideFrame : normalFrame;
+                    frame.setPixels(pixels, 0, width, 0, 0, width, Emulator.HEIGHT);
                     GameView view = gameView;
                     if (view != null) {
                         view.drawFrame(frame);
@@ -1010,10 +1135,10 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         volatile boolean running = true;
         volatile boolean paused;
 
-        private final int[] pixels = new int[Emulator.WIDTH * Emulator.HEIGHT];
+        private final int[] pixels = new int[Emulator.WIDE_WIDTH * Emulator.HEIGHT];
         private final int[] peerPixels = new int[Emulator.WIDTH * Emulator.HEIGHT];
         private final short[] audio = new short[8192];
-        private final GameState.Raw raw = new GameState.Raw();
+        private final GameState.Raw raw = new GameState.Raw(profile);
         private final GameState.Tracker tracker = new GameState.Tracker();
         private AudioTrack track;
         private int outputRate;
@@ -1043,12 +1168,12 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         public void run() {
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
             if (!Emulator.nativeOpen(romFile.getAbsolutePath(), saveFile.getAbsolutePath())) {
-                romFile.delete();
-                toast("Couldn't open that file. Restart DuoScreen and pick your .gba again.");
+                toast("Couldn't open that game. Add its .gba file again.");
                 return;
             }
             outputRate = deviceSampleRate();
             Emulator.nativeSetOutputRate(outputRate);
+            applyVideoSettings();
             loadPsynergyNames();
             track = createTrack(outputRate);
 
@@ -1173,258 +1298,42 @@ public final class MainActivity extends Activity implements CompanionView.Listen
 
         /** Reads the field Psynergy names out of the user's ROM. */
         private void loadPsynergyNames() {
+            GameProfile p = profile;
+            if (!p.supported()) {
+                return;
+            }
+            p.readAbilities(romFile);
             if (!Emulator.nativeTextOpen(romFile.getAbsolutePath())) {
                 return;
             }
-            for (int id = GameState.FIELD_PSYNERGY.nextSetBit(0); id >= 0; id = GameState.FIELD_PSYNERGY.nextSetBit(id + 1)) {
-                String name = Emulator.nativeTextGet(GameState.ABILITY_NAME_BASE + id);
+            p.findNames(Emulator::nativeTextGet);
+            if (p.nameBase < 0) {
+                return;
+            }
+            for (int id = p.field.nextSetBit(0); id >= 0; id = p.field.nextSetBit(id + 1)) {
+                String name = Emulator.nativeTextGet(p.nameBase + id);
                 if (name != null && !name.trim().isEmpty()) {
                     GameState.PSY_NAMES.put(id, name.trim());
                 }
             }
         }
 
-        /**
-         * Casts one field Psynergy through the game's own menu: open it, pick a character, switch with R
-         * until the right character's list is showing, move down to the ability, and press A.
-         * It reads the menu's list from memory between steps, so it adapts to the party.
-         */
-        private final class CastTask {
-            final int member;
-            final int ability;
-            int phase;
-            int wait;
-            int hold;
-            int holdKeys;
-            int tries;
-            int downs;
-            int polls;
-            int[] previous = new int[0];
-            int target;
-            int listLength;
-            int lastCursor;
-            int presses;
-            int aPresses;
-            int[] castList = new int[0];
-            boolean done;
-            private final byte[] list = new byte[64];
-            private final byte[] cursorBytes = new byte[0x34];
-
-            CastTask(int member, int ability) {
-                this.member = member;
-                this.ability = ability;
-            }
-
-            private void press(int keys, int gap) {
-                holdKeys = keys;
-                hold = 3;
-                wait = gap;
-            }
-
-            int next() {
-                if (hold > 0) {
-                    hold--;
-                    return holdKeys;
-                }
-                if (wait > 0) {
-                    wait--;
-                    return 0;
-                }
-                switch (phase) {
-                    case 0:
-                        previous = readMenuList();
-                        press(Emulator.KEY_SELECT, 16);
-                        phase = 1;
-                        break;
-                    case 1:
-                        press(Emulator.KEY_A, 20);
-                        phase = 2;
-                        break;
-                    case 2:
-                        press(Emulator.KEY_A, 0);
-                        polls = 0;
-                        phase = 3;
-                        break;
-                    case 3: {
-                        // Wait until the game shows a character's list (or a new one after pressing R).
-                        int[] shown = readMenuList();
-                        boolean fresh = shown.length > 0 && (tries == 0 ? polls >= 10 || !java.util.Arrays.equals(shown, previous)
-                                : !java.util.Arrays.equals(shown, previous));
-                        if (!fresh && polls++ < 120) {
-                            return 0;
-                        }
-                        int index = indexOf(shown, ability);
-                        int partySize = Math.max(1, latest != null ? latest.party.size() : 1);
-                        if (index >= 0 && (matchesMember(shown) || tries >= partySize)) {
-                            target = index;
-                            listLength = shown.length;
-                            castList = shown;
-                            presses = 0;
-                            polls = 0;
-                            phase = 4;
-                            // The list shows up a few frames before the menu takes input: let it settle.
-                            wait = 8;
-                            return 0;
-                        }
-                        if (shown.length > 0 && tries < partySize * 2) {
-                            tries++;
-                            previous = shown;
-                            polls = 0;
-                            press(Emulator.KEY_R, 8);
-                        } else {
-                            phase = 9; // couldn't find it: back out
-                            downs = 4;
-                            toast("Couldn't find that Psynergy in the menu");
-                            return next();
-                        }
-                        break;
-                    }
-                    case 4: {
-                        // Move the menu cursor onto the ability, watching where it really is.
-                        int cursor = readCursor(listLength);
-                        if (cursor < 0) {
-                            // The cursor isn't readable while the menu is still opening: wait for it.
-                            if (polls++ < 60) {
-                                return 0;
-                            }
-                            // Still can't see it: give the menu time to settle, then count presses.
-                            downs = target;
-                            wait = 24;
-                            phase = 7;
-                            return 0;
-                        }
-                        polls = 0;
-                        if (cursor == target) {
-                            wait = 2;
-                            phase = 8;
-                            return 0;
-                        }
-                        if (++presses > 60) {
-                            phase = 9;
-                            downs = 4;
-                            toast("Couldn't reach that Psynergy in the menu");
-                            return next();
-                        }
-                        lastCursor = cursor;
-                        polls = 0;
-                        press(cursor < target ? Emulator.KEY_DOWN : Emulator.KEY_UP, 0);
-                        phase = 6;
-                        break;
-                    }
-                    case 6: {
-                        // Wait for the cursor to move; if the menu ignored the press, press again.
-                        int cursor = readCursor(listLength);
-                        if (cursor != lastCursor || polls++ >= 30) {
-                            phase = 4;
-                            return next();
-                        }
-                        return 0;
-                    }
-                    case 7:
-                        if (downs > 0) {
-                            downs--;
-                            press(Emulator.KEY_DOWN, 8);
-                        } else {
-                            phase = 8;
-                            return next();
-                        }
-                        break;
-                    case 8:
-                        press(Emulator.KEY_A, 0);
-                        aPresses++;
-                        polls = 0;
-                        phase = 10;
-                        break;
-                    case 10: {
-                        // Confirm the menu took the A: the game clears its list when the Psynergy starts
-                        // (or when it asks who to heal). If the list is still up, press A again.
-                        int[] shown = readMenuList();
-                        if (!java.util.Arrays.equals(shown, castList)) {
-                            done = true;
-                            return 0;
-                        }
-                        if (polls++ < 12) {
-                            return 0;
-                        }
-                        if (aPresses < 4) {
-                            phase = 8;
-                            return next();
-                        }
-                        done = true;
-                        return 0;
-                    }
-                    case 9:
-                        if (downs > 0) {
-                            downs--;
-                            press(Emulator.KEY_B, 15);
-                        } else {
-                            done = true;
-                        }
-                        break;
-                    default:
-                        done = true;
-                        break;
-                }
-                if (hold > 0) {
-                    hold--;
-                    return holdKeys;
-                }
-                return 0;
-            }
-
-            /**
-             * The menu cursor's position in the list, or -1 if it can't be read. The game keeps it in three
-             * places while the list is open; trust it only when they agree.
-             */
-            private int readCursor(int length) {
-                Emulator.nativeReadMem(GameState.MENU_CURSOR, cursorBytes, cursorBytes.length);
-                int a = cursorBytes[0] & 0xFF;
-                int b = cursorBytes[0x28] & 0xFF;
-                int c = cursorBytes[0x30] & 0xFF;
-                int value = a == b || a == c ? a : (b == c ? b : -1);
-                return value >= 0 && value < Math.max(1, length) ? value : -1;
-            }
-
-            /** The game's on-screen Psynergy list, as ability IDs (flag bits removed). Empty if not showing. */
-            private int[] readMenuList() {
-                Emulator.nativeReadMem(GameState.MENU_PSY_LIST, list, list.length);
-                int[] out = new int[32];
-                int n = 0;
-                for (int k = 0; k < 32; k++) {
-                    int v = GameState.u16(list, 2 * k) & 0x3FF;
-                    if (v == 0) {
-                        break;
-                    }
-                    if (!GameState.FIELD_PSYNERGY.get(v)) {
-                        return new int[0]; // not a field Psynergy list (stale or unrelated data)
-                    }
-                    out[n++] = v;
-                }
-                return java.util.Arrays.copyOf(out, n);
-            }
-
-            private boolean matchesMember(int[] shown) {
-                GameState s = latest;
-                if (s == null) {
-                    return true;
-                }
-                for (GameState.Fighter f : s.party) {
-                    if (f.id == member) {
-                        return java.util.Arrays.equals(f.fieldPsynergy, shown);
-                    }
-                }
-                return true;
-            }
+        private void applyVideoSettings() {
+            Emulator.nativeSetWide(settings.wide);
+            Emulator.nativeSetCpuBoost(settings.noSlowdown ? CPU_BOOST : 1);
         }
 
-        private static int indexOf(int[] a, int v) {
-            for (int i = 0; i < a.length; i++) {
-                if (a[i] == v) {
-                    return i;
-                }
+        private final CastTask.Host castHost = new CastTask.Host() {
+            @Override
+            public GameState latest() {
+                return latest;
             }
-            return -1;
-        }
+
+            @Override
+            public void toast(String msg) {
+                MainActivity.this.toast(msg);
+            }
+        };
 
         /** How many game frames to run for this display refresh. */
         private int framesForRefresh(boolean timedOut, double frameNs) {
@@ -1460,7 +1369,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
             int pad = padKeys | (turboOn ? turboKeys : 0);
             int[] req = castRequest;
             if (req != null && cast == null) {
-                cast = new CastTask(req[0], req[1]);
+                cast = new CastTask(profile, castHost, req[0], req[1]);
             }
             int castKeys = 0;
             if (cast != null) {
@@ -1502,10 +1411,14 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         }
 
         private void publishFrame() {
-            Emulator.nativeGetFrame(pixels);
+            boolean wide = Emulator.nativeGetWideFrame(pixels);
+            if (!wide) {
+                Emulator.nativeGetFrame(pixels);
+            }
             boolean peer = linkMode && Emulator.nativeGetLinkFrame(peerPixels);
             synchronized (frameLock) {
                 System.arraycopy(pixels, 0, sharedPixels, 0, pixels.length);
+                sharedWidth = wide ? Emulator.WIDE_WIDTH : Emulator.WIDTH;
                 frameReady = true;
                 if (peer) {
                     System.arraycopy(peerPixels, 0, sharedPeerPixels, 0, peerPixels.length);
@@ -1568,6 +1481,8 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                 linkMode = false;
                 runOnUiThread(MainActivity.this::leaveTransferScreens);
                 toast("Golden Sun 1 closed");
+            } else if (cmd == CMD_VIDEO) {
+                applyVideoSettings();
             } else if (cmd == CMD_EXPORT) {
                 exportTo(pendingExport);
             } else if (cmd == CMD_LOAD) {
@@ -1610,7 +1525,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
             Emulator.nativeClose();
             boolean ok = true;
             if (saveFile.exists()) {
-                ok = copyFile(saveFile, new File(getFilesDir(), "game.sav.bak"));
+                ok = copyFile(saveFile, new File(saveFile.getPath() + ".bak"));
             }
             ok = ok && copyFile(staged, saveFile);
             staged.delete();
@@ -1620,6 +1535,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                 return;
             }
             Emulator.nativeSetOutputRate(outputRate);
+            applyVideoSettings();
             tracker.reset();
             lastRead = 0;
             toast(ok ? "Save imported. The game has restarted, so pick Continue."

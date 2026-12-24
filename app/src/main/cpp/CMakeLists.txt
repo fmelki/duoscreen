@@ -21,11 +21,11 @@ endforeach()
 add_subdirectory(${MGBA_DIR} mgba EXCLUDE_FROM_ALL)
 
 if(ANDROID)
-	add_library(duoscreen SHARED duo_core.c duo_jni.c gs_text.c)
+	add_library(duoscreen SHARED duo_core.c duo_wide.c duo_jni.c gs_text.c)
 else()
 	# Host build used only to check the native code compiles.
 	find_package(JNI REQUIRED)
-	add_library(duoscreen SHARED duo_core.c duo_jni.c gs_text.c)
+	add_library(duoscreen SHARED duo_core.c duo_wide.c duo_jni.c gs_text.c)
 	target_include_directories(duoscreen PRIVATE ${JNI_INCLUDE_DIRS})
 endif()
 

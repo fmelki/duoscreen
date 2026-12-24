@@ -141,12 +141,16 @@ final class Settings {
     volatile int turboIndex;
     volatile boolean enemyInfo;
     volatile int screens;
+    volatile boolean wide;       // widescreen view
+    volatile boolean noSlowdown; // faster game processor
 
     Settings(SharedPreferences prefs) {
         this.prefs = prefs;
         speedIndex = clamp(prefs.getInt("speed", DEFAULT_SPEED), SPEEDS.length);
         turboIndex = clamp(prefs.getInt("turbo", DEFAULT_TURBO), TURBO_PERIODS.length);
         enemyInfo = prefs.getBoolean("enemyInfo", true);
+        wide = prefs.getBoolean("wide", true);
+        noSlowdown = prefs.getBoolean("noSlowdown", true);
         screens = clamp(prefs.getInt("screens", SCREENS_NORMAL), 3);
         String saved = prefs.getString("buttonMap", null);
         if (saved == null) {
@@ -288,6 +292,16 @@ final class Settings {
     void setEnemyInfo(boolean on) {
         enemyInfo = on;
         prefs.edit().putBoolean("enemyInfo", on).apply();
+    }
+
+    void setWide(boolean on) {
+        wide = on;
+        prefs.edit().putBoolean("wide", on).apply();
+    }
+
+    void setNoSlowdown(boolean on) {
+        noSlowdown = on;
+        prefs.edit().putBoolean("noSlowdown", on).apply();
     }
 
     static String buttonName(int code) {

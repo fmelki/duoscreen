@@ -3,10 +3,13 @@
 #endif
 #include <mgba/flags.h>
 #include "duo_core.h"
+#include "duo_wide.h"
 
 #include <mgba/core/core.h>
 #include <mgba/core/serialize.h>
 #include <mgba/core/lockstep.h>
+#include <mgba/internal/arm/arm.h>
+#include <mgba/internal/gba/gba.h>
 #include <mgba/internal/gba/sio/lockstep.h>
 #include <mgba-util/audio-buffer.h>
 #include <mgba-util/audio-resampler.h>
@@ -43,6 +46,8 @@ struct DuoCore {
 	double rateAdjust;
 	struct mAudioResampler resampler;
 	struct mAudioBuffer out;
+	DuoWide* wide;
+	int cpuBoost; // 1 = the real console's speed
 };
 
 DuoCore* duo_open(const char* romPath, const char* savePath) {
@@ -81,6 +86,7 @@ void duo_close(DuoCore* duo) {
 		return;
 	}
 	duo_link_close(duo);
+	wide_close(duo->wide);
 	if (duo->resampling) {
 		mAudioResamplerDeinit(&duo->resampler);
 		mAudioBufferDeinit(&duo->out);
@@ -93,7 +99,30 @@ void duo_close(DuoCore* duo) {
 	free(duo);
 }
 
+bool duo_set_wide(DuoCore* duo, bool on) {
+	if (on && !duo->wide) {
+		duo->wide = wide_open(duo->core->board);
+	}
+	wide_set_enabled(duo->wide, on);
+	return wide_enabled(duo->wide);
+}
+
+const uint32_t* duo_wide_framebuffer(DuoCore* duo) {
+	return wide_enabled(duo->wide) ? wide_frame(duo->wide, (const uint32_t*) duo->video) : NULL;
+}
+
+int duo_wide_mode(DuoCore* duo) {
+	return wide_mode(duo->wide);
+}
+
+#ifdef DUO_WIDE_TEST
+void duo_wide_test_full(DuoCore* duo, bool on) {
+	wide_test_full(duo->wide, on);
+}
+#endif
+
 void duo_reset(DuoCore* duo) {
+	wide_forget(duo->wide);
 	duo->core->reset(duo->core);
 }
 
@@ -101,8 +130,48 @@ void duo_set_keys(DuoCore* duo, uint32_t keys) {
 	duo->core->setKeys(duo->core, keys);
 }
 
+void duo_set_cpu_boost(DuoCore* duo, int times) {
+	duo->cpuBoost = times < 1 ? 1 : (times > 8 ? 8 : times);
+}
+
+/**
+ * One frame with a faster processor: every instruction takes 1/times of its usual time, while the
+ * screen, sound and timers keep the console's own pace. Scenes that were too heavy for the GBA
+ * finish their work in time, so they stop slowing down.
+ */
+static void duo_run_boosted(DuoCore* duo) {
+	struct GBA* gba = duo->core->board;
+	struct ARMCore* cpu = gba->cpu;
+	const int times = duo->cpuBoost;
+	const uint32_t frame = gba->video.frameCounter;
+	const int32_t start = mTimingCurrentTime(&gba->timing);
+	int32_t owed = 0;
+	while (gba->video.frameCounter == frame
+			&& mTimingCurrentTime(&gba->timing) - start < VIDEO_TOTAL_LENGTH + VIDEO_HORIZONTAL_LENGTH) {
+		const int32_t before = cpu->cycles;
+		const uint32_t master = gba->timing.masterCycles;
+		ARMRun(cpu);
+		if (gba->timing.masterCycles != master) {
+			continue; // events ran, so the cycle counter started over
+		}
+		if (cpu->nextEvent - cpu->cycles < 48) {
+			// Something is about to happen (such as a memory copy the game just started, which it
+			// expects to be finished by its next instruction): keep the console's exact timing.
+			continue;
+		}
+		owed += (cpu->cycles - before) * (times - 1);
+		const int32_t refund = owed / times;
+		cpu->cycles -= refund;
+		owed -= refund * times;
+	}
+}
+
 void duo_run_frame(DuoCore* duo) {
 	DuoCore* peer = duo->peer;
+	if (!peer && duo->cpuBoost > 1) {
+		duo_run_boosted(duo);
+		return;
+	}
 	if (!peer) {
 		duo->core->runFrame(duo->core);
 		return;
@@ -299,6 +368,7 @@ bool duo_load_state(DuoCore* duo, const char* path) {
 		return false;
 	}
 	bool ok = mCoreLoadStateNamed(duo->core, vf, SAVESTATE_RTC);
+	wide_forget(duo->wide);
 	vf->close(vf);
 	return ok;
 }

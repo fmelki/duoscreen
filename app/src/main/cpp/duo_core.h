@@ -42,6 +42,16 @@ uint32_t duo_frame_count(DuoCore*);
 // 240x160 pixels, 32-bit XBGR8888 (R in the low byte), stride DUO_WIDTH.
 const uint32_t* duo_framebuffer(DuoCore*);
 
+// Runs the game's processor this many times faster (1 = like the real console), to remove slowdown.
+void duo_set_cpu_boost(DuoCore*, int times);
+
+// Wider picture (DUO_WIDE_WIDTH x 160): towns, dungeons and the world map get extra columns at the
+// sides, everything else gets black sides. The 240x160 picture stays available and unchanged.
+#define DUO_WIDE_WIDTH 284
+bool duo_set_wide(DuoCore*, bool on);
+const uint32_t* duo_wide_framebuffer(DuoCore*); // NULL while off
+int duo_wide_mode(DuoCore*);                    // 0 = black sides this frame
+
 unsigned duo_audio_rate(DuoCore*);
 // Resample to the device's output rate (e.g. 48000). After this, duo_audio_rate returns that rate.
 void duo_set_output_rate(DuoCore*, unsigned rate);

@@ -5,12 +5,17 @@ The game runs on the top screen; the bottom screen shows a live companion panel:
 
 - **Field:** party HP, PP, level and Djinn, plus touch buttons for the Psynergy, Djinn, Items and Status menus, L/R shortcuts, fast forward and quick save/load.
 - **Psynergy:** the Psynergy button lists every party member's field Psynergy (names read from your ROM); tap one to use it.
-- **Battle:** every fighter's agility and place in the turn order (predicted from agility while you pick commands, locked in once the round starts), enemy HP and elemental weakness. Enemy info can be switched off.
+- **Battle:** the panel switches here by itself when a battle starts, and back to whatever was open when it ends. It shows every fighter's agility and place in the turn order (predicted from agility while you pick commands, locked in once the round starts), enemy HP and elemental weakness. Enemy info can be switched off.
+- **Widescreen:** fills a 16:9 screen by drawing 22 more columns on each side in towns, dungeons, battles and on the world map. The extra columns come from the room data the game already keeps in memory; the original 240 columns are untouched.
+- **No slowdown:** runs the game's processor four times faster while screen, sound and timers keep their normal pace.
+- **Games:** keeps several games, each with its own save and save states.
 - **Screens:** swap the game and panel between the top and bottom screens, or turn the panel off to use another app on the bottom screen while you play (L3 toggles the panel, R3 swaps, Back also brings the panel back).
 - **Golden Sun 1 clear-data transfer:** runs your Golden Sun 1 on the other screen, joined to The Lost Age by a virtual link cable, so you can use the games' own cable transfer instead of typing a password.
 - **Settings (bottom screen):** six save-state slots with a picture of where you saved, importing and exporting battery saves (.sav/.srm, the same format RetroArch uses), per-button control mapping with turbo, and fast forward at 1.5×, 2×, 3×, 4×, 6×, 8× or as fast as the device can go, with a live speed readout.
 
-The memory map is tuned for Golden Sun: The Lost Age (US) and hacks built on it.
+The panel supports Golden Sun and Golden Sun: The Lost Age (US) and hacks built on them. The Lost Age side was
+tested against a real ROM; the Golden Sun side uses published addresses and finds the menu addresses itself.
+Other GBA games play without the panel's party and battle info.
 Emulation uses the open-source [mGBA](https://github.com/mgba-emu/mgba) core, fetched at build time.
 
 ## Using it
@@ -18,6 +23,9 @@ Emulation uses the open-source [mGBA](https://github.com/mgba-emu/mgba) core, fe
 1. On your handheld, open the Releases page of this repository and tap `DuoScreen.apk` under the latest build.
 2. Open DuoScreen and pick your own `.gba` file. It's copied into the app's private storage.
 3. In-game saves go to the app's storage automatically.
+
+Frontends (such as Cocoon) can open a game directly: package `com.fmelki.duoscreen`, activity `.MainActivity`,
+action `VIEW`, with the game's content URI as the data. A `.zip` holding one `.gba` works too.
 
 Default controls: right face button = A, bottom = B, L1/R1 = L/R, Start/Select, d-pad or left stick.
 Hold R2 to fast forward.

@@ -8,6 +8,8 @@ final class Emulator {
 
     static final int WIDTH = 240;
     static final int HEIGHT = 160;
+    /** The wide view: the same picture with 22 more columns on each side. */
+    static final int WIDE_WIDTH = 284;
 
     // GBA key bits
     static final int KEY_A = 1;
@@ -27,6 +29,11 @@ final class Emulator {
     static native void nativeClose();
     static native void nativeRunFrame(int keys);
     static native void nativeGetFrame(int[] argb);
+    /** Fills in the wide picture; false while the wide view is off. */
+    static native boolean nativeGetWideFrame(int[] argb);
+    static native void nativeSetWide(boolean on);
+    /** Runs the game's processor this many times faster (1 = the real console), which removes slowdown. */
+    static native void nativeSetCpuBoost(int times);
     static native int nativeAudioRate();
     /** Resamples game audio to the device's own output rate. */
     static native void nativeSetOutputRate(int rate);

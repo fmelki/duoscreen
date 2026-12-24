@@ -119,6 +119,39 @@ JNIEXPORT void JNICALL FN(nativeGetFrame)(JNIEnv* env, jclass cls, jintArray out
 	(*env)->ReleasePrimitiveArrayCritical(env, out, dst, 0);
 }
 
+// Copies the wide frame (DUO_WIDE_WIDTH x 160) as ARGB_8888. Returns false while the wide view is off.
+JNIEXPORT jboolean JNICALL FN(nativeGetWideFrame)(JNIEnv* env, jclass cls, jintArray out) {
+	(void) cls;
+	const uint32_t* src = g_duo ? duo_wide_framebuffer(g_duo) : NULL;
+	if (!src || (*env)->GetArrayLength(env, out) < DUO_WIDE_WIDTH * DUO_HEIGHT) {
+		return JNI_FALSE;
+	}
+	jint* dst = (*env)->GetPrimitiveArrayCritical(env, out, NULL);
+	if (!dst) {
+		return JNI_FALSE;
+	}
+	for (int i = 0; i < DUO_WIDE_WIDTH * DUO_HEIGHT; ++i) {
+		uint32_t c = src[i];
+		dst[i] = (jint) (0xFF000000u | ((c & 0xFFu) << 16) | (c & 0xFF00u) | ((c >> 16) & 0xFFu));
+	}
+	(*env)->ReleasePrimitiveArrayCritical(env, out, dst, 0);
+	return JNI_TRUE;
+}
+
+JNIEXPORT void JNICALL FN(nativeSetWide)(JNIEnv* env, jclass cls, jboolean on) {
+	(void) env; (void) cls;
+	if (g_duo) {
+		duo_set_wide(g_duo, on);
+	}
+}
+
+JNIEXPORT void JNICALL FN(nativeSetCpuBoost)(JNIEnv* env, jclass cls, jint times) {
+	(void) env; (void) cls;
+	if (g_duo) {
+		duo_set_cpu_boost(g_duo, times);
+	}
+}
+
 JNIEXPORT jint JNICALL FN(nativeAudioRate)(JNIEnv* env, jclass cls) {
 	(void) env; (void) cls;
 	return g_duo ? (jint) duo_audio_rate(g_duo) : 32768;
