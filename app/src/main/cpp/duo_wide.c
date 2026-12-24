@@ -7,6 +7,8 @@
 #include <mgba/flags.h>
 #include "duo_wide.h"
 
+#include <mgba/internal/arm/arm.h>
+#include <mgba/internal/arm/isa-inlines.h>
 #include <mgba/internal/gba/gba.h>
 #include <mgba/internal/gba/renderers/video-software.h>
 #include <mgba-util/image.h>
@@ -17,19 +19,45 @@
 #define EWRAM_SIZE 0x40000
 #define ROOM_MAP 0x10000     // 128x128 u32 cells; low 12 bits pick a 16x16 block
 #define ROOM_BLOCKS 0x20000  // 4 tilemap entries per block
-#define NO_ORIGIN (-1)
 #define LINES 160
 #define MAX_SITES 24
+#define SPRITE_MARK 0xD5     // breakpoint number placed where the game checks a sprite's y
 #define REGS 44              // display registers 0x00-0x56
 #define SOLID 0x8000         // marks a drawn pixel in the row buffers
 #define MAX_COLUMNS (240 + 2 * WIDE_MAX_SIDE)
 #define MAX_ROWS (160 + 2 * WIDE_MAX_TALL)
 #define BATTLE_END 136       // battle messages and menus start on this line
-#define EDGE 8               // how much of a room's edge repeats past it (a power of two)
 #define FADE 28              // battle effects fade out over this many pixels past the screen
 
 struct Layer {
-	int kx, ky;   // which 256-pixel square of the room this layer's scroll registers sit in
+	bool known;
+	bool follows;       // moves exactly with the camera (light and cloud layers drift on their own)
+	int x, y;           // room position of the screen's top left corner on this layer
+	int offX, offY;     // where the layer's artwork starts in the room data
+	int maskX, maskY;   // the artwork repeats every mask + 1 pixels
+};
+
+#define CHUNKS 48
+#define CHUNK_CELLS 256
+
+/** World map pieces (256x256 pixels) unpacked from the ROM, for the parts the console hasn't loaded. */
+struct World {
+	bool searched;
+	uint32_t pointerAt;  // IWRAM address of the pointer to the game's map state
+	uint32_t unpack;     // the game's own unpacking routine (ARM code in ROM)
+	bool ready;          // this frame: the state below is valid
+	uint32_t state, table;
+	uint32_t id[CHUNKS];
+	uint32_t used[CHUNKS];
+	uint32_t cells[CHUNKS][CHUNK_CELLS];
+	uint32_t clock;
+	struct mCore* helper; // a second, silent console that runs the unpacking routine
+};
+
+/** Where the game last put a sprite, before the console cut its position down to 8 bits. */
+struct Placed {
+	int16_t x, y;
+	uint32_t frame;
 };
 
 struct DuoWide {
@@ -41,10 +69,20 @@ struct DuoWide {
 	bool full;
 	bool scanned;
 	int siteCount;
+	void (*breakpoint)(struct ARMCore*, int);
+	struct Placed placed[256];
+	unsigned placedNext;
+	struct World world;
+	struct mCore* (*openHelper)(void*);
+	void* openWith;
+	// Room coordinates for each column of the row being drawn, when part of it lies past the room's edge
+	bool remapped;
+	int16_t rowX[MAX_COLUMNS], rowY[MAX_COLUMNS];
 	struct {
 		uint32_t off;
 		int kind;
 		uint16_t skip;
+		uint16_t compare;
 	} sites[MAX_SITES];
 	int mode;         // decided at the top of each frame
 	int shownMode;
@@ -106,18 +144,26 @@ static inline uint16_t roomTile(const DuoWide* w, int tx, int ty) {
 
 // ---------------------------------------------------------------- finding the room
 
-/** How many of the on-screen tiles match the room data if the layer sits at square (kx, ky). */
-static int roomMatches(const DuoWide* w, int bg, int kx, int ky, int step, int* total) {
+static inline int layerX(const struct Layer* l, int x) {
+	return l->offX + ((l->x - l->offX + x) & l->maskX);
+}
+
+static inline int layerY(const struct Layer* l, int y) {
+	return l->offY + ((l->y - l->offY + y) & l->maskY);
+}
+
+/** How many of the on-screen tiles match the room data if the layer sits where l says. */
+static int roomMatches(const DuoWide* w, int bg, const struct Layer* l, int step, int* total) {
 	uint16_t cnt = io(w, 0x08 + bg * 2);
 	uint32_t screen = ((cnt >> 8) & 31) * 0x800;
 	int sx = (io(w, 0x10 + bg * 4) & 0xFF) >> 3;
 	int sy = (io(w, 0x12 + bg * 4) & 0xFF) >> 3;
 	int hits = 0;
 	int n = 0;
-	for (int y = 0; y < 21; y += step) {
+	for (int y = 0; y < 20; y += step) {
 		for (int x = 0; x < 30; x += step) {
 			uint16_t shown = vr16(w, screen + (uint32_t) (((sy + y) & 31) * 32 + ((sx + x) & 31)) * 2);
-			hits += shown == roomTile(w, kx * 32 + sx + x, ky * 32 + sy + y);
+			hits += shown == roomTile(w, layerX(l, x * 8) >> 3, layerY(l, y * 8) >> 3);
 			n++;
 		}
 	}
@@ -125,53 +171,65 @@ static int roomMatches(const DuoWide* w, int bg, int kx, int ky, int step, int* 
 	return hits;
 }
 
-static bool layerFits(const DuoWide* w, int bg, int kx, int ky) {
+static bool layerFits(const DuoWide* w, int bg, const struct Layer* l) {
 	int n;
-	int hits = roomMatches(w, bg, kx, ky, 2, &n);
-	return hits * 100 >= n * 85;
+	int hits = roomMatches(w, bg, l, 2, &n);
+	return hits * 100 >= n * 80;
+}
+
+/** Turns a packed size such as 0x3F80007F (y in the high half, shifted by 7) into pixel masks. */
+static void readMasks(uint32_t packed, struct Layer* l) {
+	uint32_t x = packed & 0xFFFF;
+	uint32_t y = packed >> 23;
+	l->maskX = 2047;
+	l->maskY = 2047;
+	if ((x == 0x7F || x == 0x3F || x == 0x1F || x == 0x0F) && (y == 0x7F || y == 0x3F || y == 0x1F || y == 0x0F)
+			&& !(packed & 0x007F0000)) {
+		l->maskX = (int) x * 16 + 15;
+		l->maskY = (int) y * 16 + 15;
+	}
 }
 
 /** Reads the layer positions from the game's own records at off; false if they don't fit the screen. */
 static bool readLayers(DuoWide* w, uint32_t off, int stride, bool backwards, bool checkTiles) {
 	uint16_t dispcnt = io(w, 0);
 	struct Layer found[4];
+	memset(found, 0, sizeof(found));
 	bool any = false;
 	for (int bg = 1; bg < 4; bg++) {
-		uint32_t at = off + (uint32_t) (backwards ? 3 - bg : bg - 1) * stride;
-		uint32_t x = ew32(w, at);
-		uint32_t y = ew32(w, at + 4);
-		found[bg].kx = (x >> 24) & 7;
-		found[bg].ky = (y >> 24) & 7;
 		if (!(dispcnt & (0x100 << bg))) {
 			continue;
 		}
-		if ((x >> 27) || (y >> 27)) {
-			return false;
-		}
-		int dx = (int) ((x >> 16) & 0xFF) - (io(w, 0x10 + bg * 4) & 0xFF);
-		int dy = (int) ((y >> 16) & 0xFF) - (io(w, 0x12 + bg * 4) & 0xFF);
+		uint32_t at = off + (uint32_t) (backwards ? 3 - bg : bg - 1) * stride;
+		int x = (int32_t) ew32(w, at) >> 16;
+		int y = (int32_t) ew32(w, at + 4) >> 16;
 		// The game updates its records a moment before the screen: allow a small step between them.
-		int wrapX = dx > 128 ? dx - 256 : (dx < -128 ? dx + 256 : dx);
-		int wrapY = dy > 128 ? dy - 256 : (dy < -128 ? dy + 256 : dy);
-		if (abs(wrapX) > 8 || abs(wrapY) > 8) {
+		int stepX = (int8_t) (x - io(w, 0x10 + bg * 4));
+		int stepY = (int8_t) (y - io(w, 0x12 + bg * 4));
+		if (abs(stepX) > 8 || abs(stepY) > 8) {
 			return false;
 		}
-		// If that step crossed a 256-pixel line, the screen is still in the previous square.
-		int px = (int) (x >> 16) - wrapX;
-		int py = (int) (y >> 16) - wrapY;
-		found[bg].kx = (px >> 8) & 7;
-		found[bg].ky = (py >> 8) & 7;
+		struct Layer* l = &found[bg];
+		l->known = true;
+		l->x = x - stepX;
+		l->y = y - stepY;
+		l->offX = (int32_t) ew32(w, at + 8) >> 16;
+		l->offY = (int32_t) ew32(w, at + 12) >> 16;
+		readMasks(ew32(w, at + 0x28), l);
+		if (checkTiles && !layerFits(w, bg, l)) {
+			// Other layouts: no offset, one big map.
+			l->offX = 0;
+			l->offY = 0;
+			l->maskX = 2047;
+			l->maskY = 2047;
+			if (!layerFits(w, bg, l)) {
+				return false;
+			}
+		}
 		any = true;
 	}
 	if (!any) {
 		return false;
-	}
-	if (checkTiles) {
-		for (int bg = 1; bg < 4; bg++) {
-			if ((dispcnt & (0x100 << bg)) && !layerFits(w, bg, found[bg].kx, found[bg].ky)) {
-				return false;
-			}
-		}
 	}
 	memcpy(w->layer, found, sizeof(found));
 	return true;
@@ -197,13 +255,23 @@ static void readBounds(DuoWide* w) {
 				|| v[0] < v[2] || v[0] > v[4] - (240 << 16) || v[1] < v[3] || v[1] > v[5] - (160 << 16)) {
 			continue;
 		}
-		w->bounded = true;
 		w->camX = v[0] >> 16;
 		w->minX = v[2] >> 16;
 		w->maxX = v[4] >> 16;
 		w->camY = v[1] >> 16;
 		w->minY = v[3] >> 16;
 		w->maxY = v[5] >> 16;
+		for (int bg = 3; bg > 0; bg--) {
+			struct Layer* l = &w->layer[bg];
+			int x = l->x - l->offX;
+			int y = l->y - l->offY;
+			l->follows = l->known && abs(x - (v[0] >> 16)) <= 8 && abs(y - (v[1] >> 16)) <= 8;
+			if (l->follows) {
+				w->bounded = true;
+				w->camX = x; // where the screen really is, not where it's about to go
+				w->camY = y;
+			}
+		}
 		return;
 	}
 }
@@ -248,15 +316,17 @@ static bool matchByTiles(DuoWide* w) {
 		if (!(dispcnt & (0x100 << bg))) {
 			continue;
 		}
-		int best = -1;
+		struct Layer best = {0};
 		int bestHits = -1;
 		int ties = 0;
 		int n = 1;
 		for (int k = 0; k < 64; k++) {
-			int hits = roomMatches(w, bg, k & 7, k >> 3, 2, &n);
+			struct Layer at = {true, false, (k & 7) * 256 + (io(w, 0x10 + bg * 4) & 0xFF),
+				(k >> 3) * 256 + (io(w, 0x12 + bg * 4) & 0xFF), 0, 0, 2047, 2047};
+			int hits = roomMatches(w, bg, &at, 2, &n);
 			if (hits > bestHits) {
 				bestHits = hits;
-				best = k;
+				best = at;
 				ties = 1;
 			} else if (hits == bestHits) {
 				ties++;
@@ -266,11 +336,10 @@ static bool matchByTiles(DuoWide* w) {
 			return false;
 		}
 		if (ties == 1) {
-			l->kx = best & 7;
-			l->ky = best >> 3;
+			*l = best;
 			sure = true;
 		} else {
-			l->kx = NO_ORIGIN; // e.g. an empty layer: nothing to show at the sides
+			l->known = false; // e.g. an empty layer: nothing to show at the sides
 		}
 	}
 	return sure;
@@ -303,6 +372,187 @@ static bool findRoom(DuoWide* w) {
 		}
 	}
 	return !w->structAt && matchByTiles(w);
+}
+
+// ---------------------------------------------------------------- the world map beyond what's loaded
+
+static uint16_t rom16(const struct GBA* gba, uint32_t off) {
+	const uint8_t* p = (const uint8_t*) gba->memory.rom + off;
+	return p[0] | (p[1] << 8);
+}
+
+static uint32_t rom32(const struct GBA* gba, uint32_t off) {
+	return rom16(gba, off) | ((uint32_t) rom16(gba, off + 2) << 16);
+}
+
+static uint32_t callTarget(const struct GBA* gba, uint32_t off) {
+	uint32_t a = rom16(gba, off);
+	uint32_t b = rom16(gba, off + 2);
+	if ((a >> 11) != 0x1E || (b >> 11) != 0x1F) {
+		return 0;
+	}
+	int32_t jump = (int32_t) (((a & 0x7FF) << 12) | ((b & 0x7FF) << 1));
+	if (jump & (1 << 22)) {
+		jump -= 1 << 23;
+	}
+	return off + 4 + jump;
+}
+
+/**
+ * The console holds a 512x512 piece of the world map, four 256x256 chunks. Finds the game's chunk loader in
+ * the ROM, which tells where the list of chunks is and which routine unpacks one.
+ */
+static void findWorldLoader(DuoWide* w) {
+	static const uint16_t start[] = {
+		0xB5E0, 0x465F, 0x4656, 0x464D, 0xB4E0, 0x4647, 0xB480, 0x1C1D, 0x23C0, 0x049B, 0x4690, 0x6A1A, 0x468A,
+		0x218A, 0x0049, 0x1853, 0x681B,
+	};
+	struct World* m = &w->world;
+	const struct GBA* gba = w->gba;
+	m->searched = true;
+	if (!gba->memory.rom || gba->memory.romSize < 0x100000) {
+		return;
+	}
+	for (uint32_t off = 0; off < 0xFFF00; off += 2) {
+		unsigned i = 0;
+		while (i < sizeof(start) / sizeof(*start) && (i == 11 ? (rom16(gba, off + 22) & 0xF83F) == 0x681A
+				: rom16(gba, off + i * 2) == start[i])) {
+			i++;
+		}
+		if (i < sizeof(start) / sizeof(*start)) {
+			continue;
+		}
+		uint32_t unpack = callTarget(gba, off + 0x76);
+		if (!unpack || unpack + 0x4C > 0x100000 || (rom16(gba, unpack + 0x22) >> 11) != 9) {
+			return;
+		}
+		// The unpacker copies an ARM routine to fast memory and calls it: take the routine itself.
+		uint32_t literal = ((unpack + 0x22 + 4) & ~3u) + (rom16(gba, unpack + 0x22) & 0xFF) * 4;
+		uint32_t routine = rom32(gba, literal);
+		if (routine >> 24 != 8 || (routine & 3)) {
+			return;
+		}
+		m->pointerAt = 0x03000000 + ((rom16(gba, off + 22) >> 6) & 31) * 4;
+		m->unpack = routine;
+		return;
+	}
+}
+
+static bool readState(const DuoWide* w, uint32_t addr, uint32_t* out) {
+	const uint8_t* p;
+	if (addr >> 24 == 3 && (addr & 0xFFFFFF) < 0x7FF0) {
+		p = (const uint8_t*) w->gba->memory.iwram + (addr & 0x7FFF);
+	} else if (addr >> 24 == 2 && (addr & 0xFFFFFF) < 0x3FFF0) {
+		p = (const uint8_t*) w->gba->memory.wram + (addr & 0x3FFFF);
+	} else {
+		return false;
+	}
+	*out = p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t) p[3] << 24);
+	return true;
+}
+
+static int stateHalf(const DuoWide* w, uint32_t addr) {
+	uint32_t v = 0;
+	if (!readState(w, addr & ~3u, &v)) {
+		return -1;
+	}
+	return (int) ((addr & 2 ? v >> 16 : v) & 0xFFFF);
+}
+
+/** The chunk number at a place on the 32x32 chunk world. */
+static int chunkAt(const DuoWide* w, int cx, int cy) {
+	return stateHalf(w, w->world.state + 0x148 + (uint32_t) ((cy & 31) * 32 + (cx & 31)) * 2);
+}
+
+/** Checks, once a frame, that the game's map state really describes what's on screen. */
+static void readWorld(DuoWide* w, const int32_t aff[4]) {
+	struct World* m = &w->world;
+	m->ready = false;
+	if (!m->searched) {
+		findWorldLoader(w);
+	}
+	uint32_t table = 0;
+	if (!m->unpack || !readState(w, m->pointerAt, &m->state) || !readState(w, m->state + 0x114, &table)
+			|| table >> 25 != 4) {
+		return;
+	}
+	int cx = ((aff[0] + (int16_t) aff[2] * 120) >> 16) & 31;
+	int cy = (aff[1] >> 16) & 31;
+	int slot = stateHalf(w, m->state + 0x948 + (uint32_t) ((cy & 1) * 2 + (cx & 1)) * 2);
+	if (slot != chunkAt(w, cx, cy)) {
+		return;
+	}
+	if (table != m->table) {
+		m->table = table;
+		memset(m->used, 0, sizeof(m->used));
+	}
+	m->ready = true;
+}
+
+/** Runs the game's unpacking routine for one chunk on the helper console. */
+static bool unpackChunk(DuoWide* w, uint32_t source, uint32_t* cells) {
+	struct World* m = &w->world;
+	if (!m->helper) {
+		m->helper = w->openHelper ? w->openHelper(w->openWith) : NULL;
+		if (!m->helper) {
+			m->unpack = 0; // don't try again
+			return false;
+		}
+	}
+	struct GBA* gba = m->helper->board;
+	struct ARMCore* cpu = gba->cpu;
+	const uint32_t stop = 0x03007F00;
+	m->helper->reset(m->helper);
+	memset((uint8_t*) gba->memory.wram, 0, 0x1000);
+	((uint32_t*) gba->memory.iwram)[(stop & 0x7FFF) >> 2] = 0xEAFFFFFE; // wait here when done
+	cpu->cpsr.i = 1;
+	cpu->gprs[0] = source;
+	cpu->gprs[1] = 0x02000000;
+	cpu->gprs[ARM_SP] = 0x03007E00;
+	cpu->gprs[ARM_LR] = stop;
+	cpu->gprs[ARM_PC] = m->unpack;
+	ARMWritePC(cpu);
+	for (int i = 0; i < 400000; i++) {
+		if (cpu->gprs[ARM_PC] == stop + 4 && cpu->executionMode == MODE_ARM) {
+			memcpy(cells, gba->memory.wram, CHUNK_CELLS * sizeof(uint32_t));
+			return true;
+		}
+		ARMRun(cpu);
+	}
+	return false;
+}
+
+/** The 16x16 cells of one world chunk, unpacked if needed. NULL if it can't be had. */
+static const uint32_t* worldChunk(DuoWide* w, int layer, int cx, int cy) {
+	struct World* m = &w->world;
+	int number = chunkAt(w, cx, cy);
+	if (number < 0 || layer < 0 || layer > 1) {
+		return NULL;
+	}
+	uint32_t id = (uint32_t) number + (uint32_t) layer * 0x400;
+	int oldest = 0;
+	for (int i = 0; i < CHUNKS; i++) {
+		if (m->used[i] && m->id[i] == id) {
+			m->used[i] = ++m->clock;
+			return m->cells[i];
+		}
+		if (m->used[i] < m->used[oldest]) {
+			oldest = i;
+		}
+	}
+	uint32_t entry = (m->table & 0x1FFFFFF) + id * 4;
+	if (entry + 4 > w->gba->memory.romSize) {
+		return NULL;
+	}
+	uint32_t offset = rom32(w->gba, entry);
+	if (!offset) {
+		memset(m->cells[oldest], 0, sizeof(m->cells[oldest]));
+	} else if (!unpackChunk(w, m->table + offset, m->cells[oldest])) {
+		return NULL;
+	}
+	m->id[oldest] = id;
+	m->used[oldest] = ++m->clock;
+	return m->cells[oldest];
 }
 
 // ---------------------------------------------------------------- one line of one layer
@@ -342,15 +592,71 @@ static inline uint16_t tilePixel(const DuoWide* w, uint16_t cnt, uint16_t entry,
 	return idx ? w->gba->video.palette[idx] | SOLID : 0;
 }
 
-/**
- * Past a room's own edge, memory holds other rooms. Repeat this one's outermost tiles instead: they
- * are usually plain darkness, or more of the same ground, trees or water.
- */
-static inline int insideRoom(int at, int min, int max) {
-	if (at < min) {
-		return min + ((at - min) & (EDGE - 1));
+/** True if the tile at this spot of the room is one flat colour (or nothing) on every layer. */
+static bool plainAt(const DuoWide* w, int x, int y) {
+	uint16_t dispcnt = io(w, 0);
+	for (int bg = 1; bg < 4; bg++) {
+		const struct Layer* l = &w->layer[bg];
+		if (!(dispcnt & (0x100 << bg)) || !l->follows) {
+			continue;
+		}
+		uint16_t cnt = io(w, 0x08 + bg * 2);
+		uint16_t entry = roomTile(w, layerX(l, x - w->camX) >> 3, layerY(l, y - w->camY) >> 3);
+		uint32_t bytes = cnt & 0x80 ? 64 : 32;
+		uint32_t at = ((cnt >> 2) & 3) * 0x4000 + (entry & 0x3FF) * bytes;
+		if (at + bytes > 0x10000) {
+			continue;
+		}
+		uint8_t first = vr8(w, at);
+		if (!(cnt & 0x80) && (first >> 4) != (first & 15)) {
+			return false;
+		}
+		for (uint32_t i = 1; i < bytes; i++) {
+			if (vr8(w, at + i) != first) {
+				return false;
+			}
+		}
 	}
-	return at >= max ? max - EDGE + ((at - max) & (EDGE - 1)) : at;
+	return true;
+}
+
+static int reflectInto(int at, int min, int max) {
+	int size = max - min;
+	int d = at - min;
+	d = ((d % (2 * size)) + 2 * size) % (2 * size);
+	return min + (d < size ? d : 2 * size - 1 - d);
+}
+
+/**
+ * Past a room's own edge, memory holds other rooms. Carry this one on instead: plain darkness stays plain
+ * darkness, and scenery is reflected, which keeps trees, cliffs and water whole.
+ */
+static void mapPastEdges(DuoWide* w, int y, int from, int to) {
+	int ry = w->camY + y;
+	bool rowOut = ry < w->minY || ry >= w->maxY;
+	w->remapped = w->mode == 1 && w->bounded && !w->full
+			&& (rowOut || w->camX + from < w->minX || w->camX + to > w->maxX);
+	if (!w->remapped) {
+		return;
+	}
+	int edgeY = ry < w->minY ? w->minY : (ry >= w->maxY ? w->maxY - 1 : ry);
+	int flipY = reflectInto(ry, w->minY, w->maxY);
+	int tile = INT32_MIN;
+	bool plainX = false;
+	bool plainY = false;
+	for (int x = from; x < to; x++) {
+		int rx = w->camX + x;
+		bool out = rx < w->minX || rx >= w->maxX;
+		int edgeX = rx < w->minX ? w->minX : (rx >= w->maxX ? w->maxX - 1 : rx);
+		if ((rx >> 3) != tile) {
+			tile = rx >> 3;
+			plainX = out && plainAt(w, edgeX, rowOut ? flipY : ry);
+			int col = !out ? rx : (plainX ? edgeX : reflectInto(rx, w->minX, w->maxX));
+			plainY = rowOut && plainAt(w, col, edgeY);
+		}
+		w->rowX[x - from] = (int16_t) ((!out ? rx : (plainX ? edgeX : reflectInto(rx, w->minX, w->maxX))) - w->camX);
+		w->rowY[x - from] = (int16_t) ((!rowOut ? ry : (plainY ? edgeY : flipY)) - w->camY);
+	}
 }
 
 /** Text layer pixels for columns from..to of line y, into line[0...]. */
@@ -360,12 +666,14 @@ static void textLine(const DuoWide* w, int bg, int y, int from, int to, uint16_t
 	int sx = io(w, 0x10 + bg * 4) & 0x1FF;
 	int sy = io(w, 0x12 + bg * 4) & 0x1FF;
 	bool room = w->mode == 1 && bg != 0;
-	if ((bg == 0 && (y < 0 || y > 159)) || (room && l->kx < 0)) {
+	if ((bg == 0 && (y < 0 || y > 159)) || (room && !l->known)) {
 		memset(line, 0, (size_t) (to - from) * sizeof(*line));
 		return;
 	}
 	int lastTile = INT32_MIN;
+	int lastRow = INT32_MIN;
 	uint16_t entry = 0;
+	bool remap = room && w->remapped && l->follows;
 	for (int x = from; x < to; x++) {
 		uint16_t* out = &line[x - from];
 		if (bg == 0 && (x < 0 || x > 239)) {
@@ -374,16 +682,11 @@ static void textLine(const DuoWide* w, int bg, int y, int from, int to, uint16_t
 		}
 		int px, py;
 		if (room) {
-			int rx = x;
-			int ry = y;
-			if (w->bounded) {
-				rx = insideRoom(w->camX + x, w->minX, w->maxX) - w->camX;
-				ry = insideRoom(w->camY + y, w->minY, w->maxY) - w->camY;
-			}
-			px = (l->kx << 8) + (sx & 0xFF) + rx;
-			py = (l->ky << 8) + (sy & 0xFF) + ry;
-			if ((px >> 3) != lastTile) {
+			px = layerX(l, remap ? w->rowX[x - from] : x);
+			py = layerY(l, remap ? w->rowY[x - from] : y);
+			if ((px >> 3) != lastTile || (py >> 3) != lastRow) {
 				lastTile = px >> 3;
+				lastRow = py >> 3;
 				entry = roomTile(w, px >> 3, py >> 3);
 			}
 		} else {
@@ -417,13 +720,60 @@ static uint16_t affinePixel(const DuoWide* w, uint16_t cnt, int px, int py) {
 	return idx ? w->gba->video.palette[idx] | SOLID : 0;
 }
 
-static void affineLine(const DuoWide* w, int bg, const int32_t a[4], int from, int to, uint16_t* line) {
+/** One world map pixel at absolute map position (px, py), from the game's own map or an unpacked piece. */
+static uint16_t worldPixel(DuoWide* w, uint16_t cnt, int px, int py, const uint32_t** cells, int* piece) {
+	int cx = (px >> 8) & 31;
+	int cy = (py >> 8) & 31;
+	int layer = (((cnt >> 8) & 31) - 8) >> 1;
+	int want = layer << 10 | cy << 5 | cx;
+	if (want != *piece) {
+		*piece = want;
+		*cells = worldChunk(w, layer, cx, cy);
+	}
+	if (!*cells) {
+		return affinePixel(w, cnt, px, py);
+	}
+	uint32_t cell = (*cells)[((py >> 4) & 15) * 16 + ((px >> 4) & 15)] & 0xFFFF;
+	uint32_t tile = ((const uint8_t*) w->gba->memory.wram)[(ROOM_MAP + cell * 4 + ((py >> 3) & 1) * 2 + ((px >> 3) & 1)) & 0x3FFFF];
+	uint32_t base = ((cnt >> 2) & 3) * 0x4000;
+	int idx = vr8(w, (base + tile * 64 + (py & 7) * 8 + (px & 7)) & 0xFFFF);
+	return idx ? w->gba->video.palette[idx] | SOLID : 0;
+}
+
+static void affineLine(DuoWide* w, int bg, const int32_t a[4], int from, int to, uint16_t* line) {
 	uint16_t cnt = io(w, 0x08 + bg * 2);
 	bool reflect = w->mode == 3 && !w->wraps[bg];
+	if (w->mode == 2 && w->world.ready) {
+		const uint32_t* cells = NULL;
+		int piece = -1;
+		for (int x = from; x < to; x++) {
+			line[x - from] = worldPixel(w, cnt, (a[0] + (int16_t) a[2] * x) >> 8, (a[1] + (int16_t) a[3] * x) >> 8,
+					&cells, &piece);
+		}
+		return;
+	}
 	for (int x = from; x < to; x++) {
 		int at = reflect ? mirrored(x) : x;
 		line[x - from] = affinePixel(w, cnt, (a[0] + (int16_t) a[2] * at) >> 8, (a[1] + (int16_t) a[3] * at) >> 8);
 	}
+}
+
+/**
+ * The console keeps only 8 bits of a sprite's y, so with rows added above and below, one just past the top
+ * looks the same as one near the bottom. True if the game meant the top.
+ */
+static bool placedAbove(const DuoWide* w, int x, int y) {
+	uint32_t now = w->gba->video.frameCounter;
+	for (unsigned i = 1; i <= 256; i++) {
+		const struct Placed* p = &w->placed[(w->placedNext - i) & 255];
+		if (now - p->frame > 4) {
+			return false;
+		}
+		if ((p->x & 0x1FF) == x && (p->y & 0xFF) == y) {
+			return p->y < 0;
+		}
+	}
+	return false;
 }
 
 /** Fills in the sprite pixels for the columns from..to (exclusive) of line y. */
@@ -452,14 +802,14 @@ static void objLine(const DuoWide* w, int y, int from, int to, struct ObjPixel* 
 		int bw = affine && (a & 0x200) ? ow * 2 : ow;
 		int bh = affine && (a & 0x200) ? oh * 2 : oh;
 		int oy = a & 0xFF;
-		if (oy >= 160 + w->tall) {
+		int ox = b & 0x1FF;
+		if (oy >= 160 + w->tall || (oy > 128 && placedAbove(w, ox, oy))) {
 			oy -= 256;
 		}
 		int row = y - oy;
 		if (row < 0 || row >= bh) {
 			continue;
 		}
-		int ox = b & 0x1FF;
 		if (ox >= 240 + WIDE_MAX_SIDE) {
 			ox -= 512;
 		}
@@ -549,16 +899,33 @@ static int windowMask(const DuoWide* w, int x, int y) {
 	return io(w, 0x4A) & 0x3F;
 }
 
-static uint16_t mix(uint16_t a, uint16_t b, int ea, int eb) {
-	int out = 0;
-	for (int s = 0; s < 15; s += 5) {
-		int v = (((a >> s) & 31) * ea + ((b >> s) & 31) * eb) >> 4;
-		out |= (v > 31 ? 31 : v) << s;
+/** Blends like the emulator's own renderer: full 8-bit colours, cut to whole steps per channel. */
+static uint32_t mix(uint32_t a, uint32_t b, int ea, int eb) {
+	return mColorMix5Bit(ea, a & 0xFFFFFF, eb, b & 0xFFFFFF);
+}
+
+static uint32_t brighten(uint32_t c, int y) {
+	uint32_t out = 0;
+	for (uint32_t m = 0xFF; m != 0xFF000000; m <<= 8) {
+		uint32_t a = c & m;
+		out |= (a + (uint32_t) (((uint64_t) (m - a) * y) / 16)) & m;
 	}
-	return (uint16_t) out;
+	return out;
+}
+
+static uint32_t darken(uint32_t c, int y) {
+	uint32_t out = 0;
+	for (uint32_t m = 0xFF; m != 0xFF000000; m <<= 8) {
+		uint32_t a = c & m;
+		out |= (a - (a * y) / 16) & m;
+	}
+	return out;
 }
 
 static bool pastRoom(const DuoWide* w, int x, int y) {
+	if (w->mode == 1 && !w->bounded) {
+		return false;
+	}
 	if (w->mode != 1 || !w->bounded || w->full) {
 		return false;
 	}
@@ -566,7 +933,7 @@ static bool pastRoom(const DuoWide* w, int x, int y) {
 }
 
 /** Puts the layers of one pixel together the way the console does. */
-static uint16_t compose(const DuoWide* w, const uint16_t rows[4][MAX_COLUMNS], const int* order, const int* prios,
+static uint32_t compose(const DuoWide* w, const uint16_t rows[4][MAX_COLUMNS], const int* order, const int* prios,
 		int count, const struct ObjPixel* o, int i, int mask, int without) {
 	uint16_t color[2];
 	int layer[2];
@@ -606,19 +973,20 @@ static uint16_t compose(const DuoWide* w, const uint16_t rows[4][MAX_COLUMNS], c
 	eva = eva > 16 ? 16 : eva;
 	evb = evb > 16 ? 16 : evb;
 	evy = evy > 16 ? 16 : evy;
-	uint16_t c = color[0] & 0x7FFF;
+	uint32_t c = mColorFrom555(color[0] & 0x7FFF);
+	uint32_t under = mColorFrom555(color[1] & 0x7FFF);
 	if (semi && second) {
-		return mix(c, color[1], eva, evb);
+		return mix(c, under, eva, evb);
 	}
 	if ((mask & 0x20) && first) {
 		if (effect == 1 && second) {
-			return mix(c, color[1], eva, evb);
+			return mix(c, under, eva, evb);
 		}
 		if (effect == 2) {
-			return mix(c, 0x7FFF, 16 - evy, evy);
+			return brighten(c, evy);
 		}
 		if (effect == 3) {
-			return mix(c, 0, 16 - evy, 0);
+			return darken(c, evy);
 		}
 	}
 	return c;
@@ -644,6 +1012,7 @@ static void drawRow(DuoWide* w, int y, int scenery, int from, int to, const int3
 	int order[4], prios[4];
 	int count = 0;
 	uint16_t rows[4][MAX_COLUMNS];
+	mapPastEdges(w, y, from, to);
 	int loose = 0; // effect layers, which fade out past the screen
 	for (int p = 0; p < 4; p++) {
 		for (int bg = 0; bg < 4; bg++) {
@@ -674,7 +1043,7 @@ static void drawRow(DuoWide* w, int y, int scenery, int from, int to, const int3
 		if (pastRoom(w, x, y)) {
 			objs[i].set = false;
 		}
-		uint16_t c = compose(w, rows, order, prios, count, &objs[i], i, mask, 0);
+		uint32_t c = compose(w, rows, order, prios, count, &objs[i], i, mask, 0);
 		if (loose && !w->full) {
 			int past = x < 0 ? -x : (x > 239 ? x - 239 : 0);
 			past = past > above / 2 ? past : above / 2;
@@ -683,7 +1052,7 @@ static void drawRow(DuoWide* w, int y, int scenery, int from, int to, const int3
 				c = mix(c, compose(w, rows, order, prios, count, &objs[i], i, mask, loose), keep, 16 - keep);
 			}
 		}
-		out[x] = mColorFrom555(c & 0x7FFF) | 0xFF000000;
+		out[x] = (c & 0xFFFFFF) | 0xFF000000;
 	}
 }
 
@@ -750,6 +1119,7 @@ static void startFrame(DuoWide* w) {
 			w->mode = 1;
 		} else if ((dispcnt & 7) == 2) {
 			w->mode = 2;
+			readWorld(w, w->lineAff[0][3]);
 		} else if ((dispcnt & 7) == 1) {
 			w->mode = 3;
 		}
@@ -995,15 +1365,6 @@ static void drawLine(struct GBAVideoRenderer* renderer, int y) {
 
 // ---------------------------------------------------------------- showing sprites past the old screen edge
 
-static uint16_t rom16(const struct GBA* gba, uint32_t off) {
-	const uint8_t* p = (const uint8_t*) gba->memory.rom + off;
-	return p[0] | (p[1] << 8);
-}
-
-static uint32_t rom32(const struct GBA* gba, uint32_t off) {
-	return rom16(gba, off) | ((uint32_t) rom16(gba, off + 2) << 16);
-}
-
 static void patch16(struct GBA* gba, uint32_t off, uint16_t value) {
 	int16_t old;
 	GBAPatch16(gba->cpu, 0x08000000 + off, (int16_t) value, &old);
@@ -1012,6 +1373,45 @@ static void patch16(struct GBA* gba, uint32_t off, uint16_t value) {
 static void patch32(struct GBA* gba, uint32_t off, uint32_t value) {
 	int32_t old;
 	GBAPatch32(gba->cpu, 0x08000000 + off, (int32_t) value, &old);
+}
+
+/**
+ * Stands in for the game's "y > 159: skip this sprite", whose branch comes next. Checks against the bigger
+ * picture on all sides, and remembers the position.
+ */
+static void placeSprite(struct ARMCore* cpu, int immediate) {
+	DuoWide* w = s_wide;
+	if (!w || w->gba->cpu != cpu || immediate != SPRITE_MARK) {
+		if (w) {
+			w->breakpoint(cpu, immediate);
+		}
+		return;
+	}
+	uint32_t at = (cpu->gprs[ARM_PC] - 4) & 0x1FFFFFF;
+	for (int i = 0; i < w->siteCount; i++) {
+		int x, y;
+		if (w->sites[i].kind == 3 && w->sites[i].off + 4 == at) {
+			x = cpu->gprs[(rom16(w->gba, at - 4) >> 8) & 7];
+			y = cpu->gprs[(w->sites[i].compare >> 8) & 7];
+		} else if (w->sites[i].kind == 5 && w->sites[i].off == at) {
+			x = ((int32_t) cpu->memory.load32(cpu, cpu->gprs[ARM_SP] + 12, NULL) >> 16) - 8;
+			y = cpu->gprs[(w->sites[i].skip >> 8) & 7];
+		} else {
+			continue;
+		}
+		bool hidden = x >= 240 + w->side || x <= -w->side - 64 || y >= 160 + w->tall || y <= -w->tall - 64;
+		cpu->cpsr.n = !hidden; // "greater than" is taken when hidden
+		cpu->cpsr.v = 0;
+		cpu->cpsr.z = 0;
+		cpu->cpsr.c = hidden;
+		if (!hidden) {
+			struct Placed* p = &w->placed[w->placedNext++ & 255];
+			p->x = (int16_t) x;
+			p->y = (int16_t) y;
+			p->frame = w->gba->video.frameCounter;
+		}
+		return;
+	}
 }
 
 /**
@@ -1035,6 +1435,9 @@ static void patchSpriteChecks(DuoWide* w, int side, int tall) {
 			} else if ((op & 0xF8FF) == 0x28EF && (rom16(gba, off + 2) & 0xFF00) == 0xDC00
 					&& (rom16(gba, off + 4) & 0xF8FF) == 0x289F && (rom16(gba, off + 6) & 0xFF00) == 0xDC00) {
 				kind = 3; // Sprite drawing: "x > 239: skip" then "y > 159: skip"
+			} else if ((op & 0xF8FF) == 0x289F && (rom16(gba, off + 2) & 0xFF00) == 0xDC00
+					&& rom16(gba, off + 4) == 0x1C38 && rom16(gba, off + 6) == 0x301C && rom16(gba, off + 18) == 0x9903) {
+				kind = 5; // Shadows: "y > 159: skip", with x kept on the stack
 			} else if ((op & 0xF8FF) == 0x2098 && (rom16(gba, off + 2) & 0xF8FF) == 0x3020
 					&& (rom16(gba, off + 4) & 0xFFC0) == 0x0040 && (rom16(gba, off + 6) & 0xFFC0) == 0x4280) {
 				kind = 4; // Single sprites: x + 32 must be at most 304, then y + 32 at most 240
@@ -1042,7 +1445,8 @@ static void patchSpriteChecks(DuoWide* w, int side, int tall) {
 			if (kind) {
 				w->sites[w->siteCount].off = off;
 				w->sites[w->siteCount].kind = kind;
-				w->sites[w->siteCount++].skip = rom16(gba, off + 2);
+				w->sites[w->siteCount].compare = rom16(gba, off + 4);
+				w->sites[w->siteCount++].skip = rom16(gba, kind == 5 ? off : off + 2);
 			}
 		}
 	}
@@ -1058,8 +1462,12 @@ static void patchSpriteChecks(DuoWide* w, int side, int tall) {
 			patch32(gba, off + 4, ((uint32_t) (304 + 2 * side) << 16) - 2);
 			break;
 		case 3:
+			// Both checks happen in placeSprite, which also notes the full position.
 			patch16(gba, off + 2, side ? 0x46C0 : w->sites[i].skip); // nop, or the original branch
-			patch16(gba, off + 4, (uint16_t) ((rom16(gba, off + 4) & 0xFF00) | (159 + tall)));
+			patch16(gba, off + 4, side ? 0xBE00 | SPRITE_MARK : w->sites[i].compare);
+			break;
+		case 5:
+			patch16(gba, off, side ? 0xBE00 | SPRITE_MARK : w->sites[i].skip);
 			break;
 		case 4:
 			patch16(gba, off, (uint16_t) ((rom16(gba, off) & 0xFF00) | (152 + side)));
@@ -1067,7 +1475,7 @@ static void patchSpriteChecks(DuoWide* w, int side, int tall) {
 			if ((rom16(gba, off + 14) & 0xF8FF) >= 0x3020 && (rom16(gba, off + 14) & 0xF800) == 0x3000
 					&& (rom16(gba, off + 16) & 0xF800) == 0x2800) {
 				int limit = 240 + tall;
-				patch16(gba, off + 14, (uint16_t) ((rom16(gba, off + 14) & 0xFF00) | (32 + tall)));
+				patch16(gba, off + 14, (uint16_t) ((rom16(gba, off + 14) & 0xFF00) | (32 + (tall > 24 ? 24 : tall))));
 				patch16(gba, off + 16, (uint16_t) ((rom16(gba, off + 16) & 0xFF00) | (limit > 255 ? 255 : limit)));
 			}
 			break;
@@ -1077,16 +1485,20 @@ static void patchSpriteChecks(DuoWide* w, int side, int tall) {
 
 // ---------------------------------------------------------------- setup
 
-DuoWide* wide_open(struct GBA* gba) {
+DuoWide* wide_open(struct GBA* gba, struct mCore* (*openHelper)(void*), void* with) {
 	if (!gba || !gba->video.renderer) {
 		return NULL;
 	}
 	DuoWide* w = calloc(1, sizeof(*w));
 	w->gba = gba;
+	w->openHelper = openHelper;
+	w->openWith = with;
 	w->regs = gba->memory.io;
 	w->renderer = gba->video.renderer;
 	w->draw = w->renderer->drawScanline;
 	w->renderer->drawScanline = drawLine;
+	w->breakpoint = gba->cpu->irqh.bkpt16;
+	gba->cpu->irqh.bkpt16 = placeSprite;
 	s_wide = w;
 	return w;
 }
@@ -1096,6 +1508,11 @@ void wide_close(DuoWide* w) {
 		return;
 	}
 	w->renderer->drawScanline = w->draw;
+	w->gba->cpu->irqh.bkpt16 = w->breakpoint;
+	if (w->world.helper) {
+		w->world.helper->unloadROM(w->world.helper);
+		w->world.helper->deinit(w->world.helper);
+	}
 	if (s_wide == w) {
 		s_wide = NULL;
 	}

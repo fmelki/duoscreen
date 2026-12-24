@@ -47,6 +47,8 @@ struct DuoCore {
 	struct mAudioResampler resampler;
 	struct mAudioBuffer out;
 	DuoWide* wide;
+	char* romPath;
+	mColor* helperVideo;
 	int cpuBoost; // 1 = the real console's speed
 };
 
@@ -63,6 +65,7 @@ DuoCore* duo_open(const char* romPath, const char* savePath) {
 
 	DuoCore* duo = calloc(1, sizeof(*duo));
 	duo->core = core;
+	duo->romPath = strdup(romPath);
 	duo->video = calloc(DUO_WIDTH * DUO_HEIGHT, sizeof(mColor));
 	core->setVideoBuffer(core, duo->video, DUO_WIDTH);
 	core->setAudioBufferSize(core, 2048);
@@ -96,12 +99,37 @@ void duo_close(DuoCore* duo) {
 		duo->core->deinit(duo->core);
 	}
 	free(duo->video);
+	free(duo->helperVideo);
+	free(duo->romPath);
 	free(duo);
+}
+
+/** A second console with the same game and no save, for running one of its routines out of sight. */
+static struct mCore* duo_open_helper(void* with) {
+	DuoCore* duo = with;
+	struct mCore* core = mCoreFind(duo->romPath);
+	if (!core) {
+		return NULL;
+	}
+	if (!core->init(core)) {
+		return NULL;
+	}
+	mCoreInitConfig(core, "duoscreen");
+	if (!duo->helperVideo) {
+		duo->helperVideo = calloc(DUO_WIDTH * DUO_HEIGHT, sizeof(mColor));
+	}
+	core->setVideoBuffer(core, duo->helperVideo, DUO_WIDTH);
+	if (!mCoreLoadFile(core, duo->romPath)) {
+		core->deinit(core);
+		return NULL;
+	}
+	core->reset(core);
+	return core;
 }
 
 void duo_set_view(DuoCore* duo, int side, int tall) {
 	if (side > 0 && !duo->wide) {
-		duo->wide = wide_open(duo->core->board);
+		duo->wide = wide_open(duo->core->board, duo_open_helper, duo);
 	}
 	wide_set_size(duo->wide, side, tall);
 }

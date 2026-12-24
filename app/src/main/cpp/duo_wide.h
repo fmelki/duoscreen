@@ -9,10 +9,12 @@
 #define WIDE_MAX_TALL 40
 
 struct GBA;
+struct mCore;
 typedef struct DuoWide DuoWide;
 
 // Hooks the core's renderer. The normal 240x160 picture is left exactly as it was.
-DuoWide* wide_open(struct GBA* gba);
+// openHelper starts a second console with the same game, used to unpack parts of the world map.
+DuoWide* wide_open(struct GBA* gba, struct mCore* (*openHelper)(void*), void* with);
 void wide_close(DuoWide*);
 // How many columns to add on each side and rows above and below. 0, 0 = off.
 void wide_set_size(DuoWide*, int side, int tall);
