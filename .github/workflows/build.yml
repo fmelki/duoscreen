@@ -31,6 +31,24 @@ jobs:
           # Save downloaded dependencies on this branch too, so builds don't re-download (and get rate-limited).
           cache-read-only: false
 
+      # SIGNING_KEY holds "password:base64 keystore". The same key every time lets updates install in place.
+      - name: Load the permanent signing key
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+        run: |
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "SIGNED_WITH=temporary key (uninstall the old version first)" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          key="$(printf '%s' "$SIGNING_KEY" | tr -d '[:space:]')"
+          pass="${key%%:*}"
+          echo "::add-mask::$pass"
+          printf '%s' "${key#*:}" | base64 -d > "$RUNNER_TEMP/duoscreen.jks"
+          keytool -list -keystore "$RUNNER_TEMP/duoscreen.jks" -storepass "$pass" -alias duoscreen > /dev/null
+          echo "DUO_KEYSTORE=$RUNNER_TEMP/duoscreen.jks" >> "$GITHUB_ENV"
+          echo "DUO_KEYSTORE_PASSWORD=$pass" >> "$GITHUB_ENV"
+          echo "SIGNED_WITH=permanent key" >> "$GITHUB_ENV"
+
       - name: Build
         run: |
           # Retry once if a download server rate-limits us.
@@ -51,4 +69,4 @@ jobs:
           gh release create latest DuoScreen.apk \
             --target "$GITHUB_SHA" \
             --title "DuoScreen (latest build)" \
-            --notes "Built from ${GITHUB_SHA::7}. Install DuoScreen.apk on your Thor, open it and pick your own .gba file."
+            --notes "Built from ${GITHUB_SHA::7}, signed with the ${SIGNED_WITH}. Install DuoScreen.apk on your Thor, open it and pick your own .gba file."

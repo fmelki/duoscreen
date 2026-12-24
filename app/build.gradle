@@ -17,11 +17,24 @@ android {
         }
     }
 
+    // The permanent key comes from the repository's private SIGNING_KEY secret (see the build workflow).
+    def permanentKey = System.getenv('DUO_KEYSTORE')
+    if (permanentKey) {
+        signingConfigs {
+            permanent {
+                storeFile file(permanentKey)
+                storePassword System.getenv('DUO_KEYSTORE_PASSWORD')
+                keyAlias 'duoscreen'
+                keyPassword System.getenv('DUO_KEYSTORE_PASSWORD')
+            }
+        }
+    }
+
     buildTypes {
         release {
             minifyEnabled false
-            // Signed with the build machine's debug key so it installs directly.
-            signingConfig signingConfigs.debug
+            // Without the permanent key, use the build machine's debug key so the app still installs.
+            signingConfig permanentKey ? signingConfigs.permanent : signingConfigs.debug
         }
     }
 
