@@ -99,16 +99,21 @@ void duo_close(DuoCore* duo) {
 	free(duo);
 }
 
-bool duo_set_wide(DuoCore* duo, bool on) {
-	if (on && !duo->wide) {
+void duo_set_view(DuoCore* duo, int side, int tall) {
+	if (side > 0 && !duo->wide) {
 		duo->wide = wide_open(duo->core->board);
 	}
-	wide_set_enabled(duo->wide, on);
-	return wide_enabled(duo->wide);
+	wide_set_size(duo->wide, side, tall);
 }
 
-const uint32_t* duo_wide_framebuffer(DuoCore* duo) {
-	return wide_enabled(duo->wide) ? wide_frame(duo->wide, (const uint32_t*) duo->video) : NULL;
+void duo_skip_view(DuoCore* duo, bool skip) {
+	wide_set_skip(duo->wide, skip);
+}
+
+const uint32_t* duo_view_framebuffer(DuoCore* duo, int* width, int* height) {
+	*width = DUO_WIDTH + 2 * wide_side(duo->wide);
+	*height = DUO_HEIGHT + 2 * wide_tall(duo->wide);
+	return wide_enabled(duo->wide) ? wide_frame(duo->wide) : NULL;
 }
 
 int duo_wide_mode(DuoCore* duo) {

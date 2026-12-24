@@ -79,8 +79,9 @@ public final class MainActivity extends Activity implements CompanionView.Listen
 
     // Shared frame between the emulation and drawing threads
     private final Object frameLock = new Object();
-    private final int[] sharedPixels = new int[Emulator.WIDE_WIDTH * Emulator.HEIGHT];
+    private final int[] sharedPixels = new int[Emulator.MAX_WIDTH * Emulator.MAX_HEIGHT];
     private int sharedWidth = Emulator.WIDTH;
+    private int sharedHeight = Emulator.HEIGHT;
     private final int[] sharedPeerPixels = new int[Emulator.WIDTH * Emulator.HEIGHT];
     private boolean frameReady;
     private boolean peerReady;
@@ -366,6 +367,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
             }
         }
         settings.setScreens(mode);
+        commands.add(new int[] {CMD_VIDEO, 0});
         refreshCompanion();
     }
 
@@ -545,7 +547,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         }
         view.setToggles(fastToggle, settings.enemyInfo);
         view.setSpeedIndex(settings.speedIndex);
-        view.setPicture(settings.wide, settings.noSlowdown);
+        view.setPicture(settings.wide, settings.noSlowdown, settings.size);
         String[] gameNames = new String[games.size()];
         int playing = -1;
         for (int i = 0; i < gameNames.length; i++) {
@@ -961,6 +963,10 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                 settings.setWide(!settings.wide);
                 commands.add(new int[] {CMD_VIDEO, 0});
                 break;
+            case CompanionView.A_SIZE:
+                settings.setSize(arg);
+                commands.add(new int[] {CMD_VIDEO, 0});
+                break;
             case CompanionView.A_NO_SLOWDOWN:
                 settings.setNoSlowdown(!settings.noSlowdown);
                 commands.add(new int[] {CMD_VIDEO, 0});
@@ -1078,15 +1084,15 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         @Override
         public void run() {
             Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY);
-            int[] pixels = new int[Emulator.WIDE_WIDTH * Emulator.HEIGHT];
+            int[] pixels = new int[Emulator.MAX_WIDTH * Emulator.MAX_HEIGHT];
             int[] peerPixels = new int[Emulator.WIDTH * Emulator.HEIGHT];
-            Bitmap wideFrame = Bitmap.createBitmap(Emulator.WIDE_WIDTH, Emulator.HEIGHT, Bitmap.Config.ARGB_8888);
-            Bitmap normalFrame = Bitmap.createBitmap(Emulator.WIDTH, Emulator.HEIGHT, Bitmap.Config.ARGB_8888);
+            Bitmap frame = Bitmap.createBitmap(Emulator.WIDTH, Emulator.HEIGHT, Bitmap.Config.ARGB_8888);
             Bitmap peerFrame = Bitmap.createBitmap(Emulator.WIDTH, Emulator.HEIGHT, Bitmap.Config.ARGB_8888);
             while (running) {
                 boolean gotMain;
                 boolean gotPeer;
                 int width;
+                int height;
                 synchronized (frameLock) {
                     while (!frameReady && !peerReady && running) {
                         try {
@@ -1100,6 +1106,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                     }
                     gotMain = frameReady;
                     width = sharedWidth;
+                    height = sharedHeight;
                     gotPeer = peerReady;
                     if (gotMain) {
                         System.arraycopy(sharedPixels, 0, pixels, 0, pixels.length);
@@ -1111,18 +1118,20 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                     peerReady = false;
                 }
                 if (gotMain) {
-                    Bitmap frame = width == Emulator.WIDE_WIDTH ? wideFrame : normalFrame;
-                    frame.setPixels(pixels, 0, width, 0, 0, width, Emulator.HEIGHT);
+                    if (frame.getWidth() != width || frame.getHeight() != height) {
+                        frame = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+                    }
+                    frame.setPixels(pixels, 0, width, 0, 0, width, height);
                     GameView view = gameView;
                     if (view != null) {
-                        view.drawFrame(frame);
+                        view.drawFrame(frame, Emulator.HEIGHT + 2 * Settings.VIEWS[settings.size][1]);
                     }
                 }
                 if (gotPeer) {
                     peerFrame.setPixels(peerPixels, 0, Emulator.WIDTH, 0, 0, Emulator.WIDTH, Emulator.HEIGHT);
                     GameView view = peerView;
                     if (view != null) {
-                        view.drawFrame(peerFrame);
+                        view.drawFrame(peerFrame, Emulator.HEIGHT);
                     }
                 }
             }
@@ -1135,7 +1144,9 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         volatile boolean running = true;
         volatile boolean paused;
 
-        private final int[] pixels = new int[Emulator.WIDE_WIDTH * Emulator.HEIGHT];
+        private final int[] pixels = new int[Emulator.MAX_WIDTH * Emulator.MAX_HEIGHT];
+        private int side; // the bigger picture's extra columns and rows, as last set
+        private int tall;
         private final int[] peerPixels = new int[Emulator.WIDTH * Emulator.HEIGHT];
         private final short[] audio = new short[8192];
         private final GameState.Raw raw = new GameState.Raw(profile);
@@ -1206,9 +1217,11 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                     // Run the menu steps unthrottled (no sound) so a cast takes a blink.
                     int guard = 0;
                     do {
-                        stepFrame(false);
+                        stepFrame(false, false);
                         meterFrames++;
                     } while ((castRequest != null || cast != null) && ++guard < 1200);
+                    stepFrame(false, true);
+                    meterFrames++;
                     publishFrame();
                     maybeReadState();
                     continue;
@@ -1235,7 +1248,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                         }
                         int ran = 0;
                         while (ffFrames < target && ran < 30) {
-                            stepFrame(false);
+                            stepFrame(false, ffFrames + 1 >= target || ran == 29);
                             ffFrames++;
                             ran++;
                         }
@@ -1246,9 +1259,11 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                     } else {
                         long end = now + 12_000_000L;
                         do {
-                            stepFrame(false);
+                            stepFrame(false, false);
                             meterFrames++;
                         } while (System.nanoTime() < end);
+                        stepFrame(false, true);
+                        meterFrames++;
                         publishFrame();
                     }
                     wasFast = true;
@@ -1267,7 +1282,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                     seenTick = tick;
                     int n = framesForRefresh(timedOut, frameNs);
                     for (int i = 0; i < n; i++) {
-                        stepFrame(true);
+                        stepFrame(true, i == n - 1);
                         meterFrames++;
                     }
                     if (n > 0) {
@@ -1319,7 +1334,11 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         }
 
         private void applyVideoSettings() {
-            Emulator.nativeSetWide(settings.wide);
+            // With the game on the bottom screen there's no room around it to fill.
+            boolean fill = settings.wide && settings.screens != Settings.SCREENS_SWAPPED;
+            side = fill ? Settings.VIEWS[settings.size][0] : 0;
+            tall = fill ? Settings.VIEWS[settings.size][1] : 0;
+            Emulator.nativeSetView(side, tall);
             Emulator.nativeSetCpuBoost(settings.noSlowdown ? CPU_BOOST : 1);
         }
 
@@ -1363,7 +1382,8 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         }
 
         /** Runs one game frame and queues its sound, keeping the sound queue at a steady level. */
-        private void stepFrame(boolean withSound) {
+        private void stepFrame(boolean withSound, boolean shown) {
+            Emulator.nativeSkipView(!shown);
             int period = Settings.TURBO_PERIODS[settings.turboIndex];
             boolean turboOn = (frames % period) < period / 2;
             int pad = padKeys | (turboOn ? turboKeys : 0);
@@ -1411,14 +1431,15 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         }
 
         private void publishFrame() {
-            boolean wide = Emulator.nativeGetWideFrame(pixels);
+            boolean wide = side > 0 && Emulator.nativeGetViewFrame(pixels);
             if (!wide) {
                 Emulator.nativeGetFrame(pixels);
             }
             boolean peer = linkMode && Emulator.nativeGetLinkFrame(peerPixels);
             synchronized (frameLock) {
                 System.arraycopy(pixels, 0, sharedPixels, 0, pixels.length);
-                sharedWidth = wide ? Emulator.WIDE_WIDTH : Emulator.WIDTH;
+                sharedWidth = Emulator.WIDTH + (wide ? 2 * side : 0);
+                sharedHeight = Emulator.HEIGHT + (wide ? 2 * tall : 0);
                 frameReady = true;
                 if (peer) {
                     System.arraycopy(peerPixels, 0, sharedPeerPixels, 0, peerPixels.length);

@@ -45,12 +45,13 @@ const uint32_t* duo_framebuffer(DuoCore*);
 // Runs the game's processor this many times faster (1 = like the real console), to remove slowdown.
 void duo_set_cpu_boost(DuoCore*, int times);
 
-// Wider picture (DUO_WIDE_WIDTH x 160): towns, dungeons and the world map get extra columns at the
-// sides, everything else gets black sides. The 240x160 picture stays available and unchanged.
-#define DUO_WIDE_WIDTH 284
-bool duo_set_wide(DuoCore*, bool on);
-const uint32_t* duo_wide_framebuffer(DuoCore*); // NULL while off
-int duo_wide_mode(DuoCore*);                    // 0 = black sides this frame
+// Bigger picture: adds `side` columns at each side and `tall` rows above and below in the Golden Sun games'
+// towns, dungeons, world map and battles; everything else gets black surroundings. 0, 0 = off.
+// The 240x160 picture stays available and unchanged.
+void duo_set_view(DuoCore*, int side, int tall);
+const uint32_t* duo_view_framebuffer(DuoCore*, int* width, int* height); // NULL while off
+void duo_skip_view(DuoCore*, bool skip); // don't draw the extra parts of frames that won't be shown
+int duo_wide_mode(DuoCore*);             // 0 = black surroundings this frame
 
 unsigned duo_audio_rate(DuoCore*);
 // Resample to the device's output rate (e.g. 48000). After this, duo_audio_rate returns that rate.

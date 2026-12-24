@@ -9,7 +9,7 @@ import android.graphics.Rect;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 
-/** Draws the game frame scaled to fit, with crisp pixels. Shows the wide picture only where it fits. */
+/** Draws the game frame with crisp pixels. Shows the bigger picture only on wide screens. */
 final class GameView extends SurfaceView implements SurfaceHolder.Callback {
     private final Object lock = new Object();
     private final Paint paint = new Paint();
@@ -47,8 +47,11 @@ final class GameView extends SurfaceView implements SurfaceHolder.Callback {
         }
     }
 
-    /** Called from the emulation thread. */
-    void drawFrame(Bitmap frame) {
+    /**
+     * Called from the drawing thread. rows is how many game lines fill the height of a wide screen: 160 for the
+     * biggest picture, more to show the game smaller.
+     */
+    void drawFrame(Bitmap frame, int rows) {
         synchronized (lock) {
             if (!ready) {
                 return;
@@ -67,19 +70,21 @@ final class GameView extends SurfaceView implements SurfaceHolder.Callback {
                 int w = c.getWidth();
                 int h = c.getHeight();
                 int fw = frame.getWidth();
-                float scale = Math.min(w / (float) fw, h / (float) Emulator.HEIGHT);
-                if (fw > Emulator.WIDTH) {
-                    // On a squarer screen the extra width would shrink the picture: show the usual part instead.
-                    float normal = Math.min(w / (float) Emulator.WIDTH, h / (float) Emulator.HEIGHT);
-                    if (scale < normal * 0.97f) {
-                        scale = normal;
-                        fw = Emulator.WIDTH;
-                    }
+                int fh = frame.getHeight();
+                float scale;
+                if (w >= h * 1.6f) {
+                    scale = Math.min(w / (float) fw, h / (float) Math.max(rows, fh));
+                } else {
+                    // On a squarer screen, extras would only shrink the picture: show the original part.
+                    fw = Emulator.WIDTH;
+                    fh = Emulator.HEIGHT;
+                    scale = Math.min(w / (float) fw, h / (float) fh);
                 }
-                int side = (frame.getWidth() - fw) / 2;
-                src.set(side, 0, side + fw, Emulator.HEIGHT);
+                int left = (frame.getWidth() - fw) / 2;
+                int top = (frame.getHeight() - fh) / 2;
+                src.set(left, top, left + fw, top + fh);
                 int dw = Math.round(fw * scale);
-                int dh = Math.round(Emulator.HEIGHT * scale);
+                int dh = Math.round(fh * scale);
                 int x = (w - dw) / 2;
                 int y = (h - dh) / 2;
                 dst.set(x, y, x + dw, y + dh);

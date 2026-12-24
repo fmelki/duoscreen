@@ -8,8 +8,9 @@ final class Emulator {
 
     static final int WIDTH = 240;
     static final int HEIGHT = 160;
-    /** The wide view: the same picture with 22 more columns on each side. */
-    static final int WIDE_WIDTH = 284;
+    /** The biggest picture nativeSetView can make. */
+    static final int MAX_WIDTH = 432;
+    static final int MAX_HEIGHT = 240;
 
     // GBA key bits
     static final int KEY_A = 1;
@@ -29,9 +30,12 @@ final class Emulator {
     static native void nativeClose();
     static native void nativeRunFrame(int keys);
     static native void nativeGetFrame(int[] argb);
-    /** Fills in the wide picture; false while the wide view is off. */
-    static native boolean nativeGetWideFrame(int[] argb);
-    static native void nativeSetWide(boolean on);
+    /** Adds columns at each side and rows above and below the picture. 0, 0 = just the original. */
+    static native void nativeSetView(int side, int tall);
+    /** Skips drawing those extras for frames that won't be shown. */
+    static native void nativeSkipView(boolean skip);
+    /** Fills in the bigger picture, (240 + 2 side) x (160 + 2 tall); false while it's off. */
+    static native boolean nativeGetViewFrame(int[] argb);
     /** Runs the game's processor this many times faster (1 = the real console), which removes slowdown. */
     static native void nativeSetCpuBoost(int times);
     static native int nativeAudioRate();

@@ -50,6 +50,7 @@ final class CompanionView extends View {
     static final int A_ADD_GAME = 36;
     static final int A_WIDE = 37;
     static final int A_NO_SLOWDOWN = 38;
+    static final int A_SIZE = 39;           // arg: index into Settings.VIEWS
     static final int NO_BUTTON = Integer.MIN_VALUE;
     private static final int T_PAGE = 30;   // tab press, handled here
 
@@ -140,6 +141,7 @@ final class CompanionView extends View {
     private int page = PAGE_MAIN;
     private boolean wide;
     private boolean noSlowdown;
+    private int size;
     private String[] gameNames = new String[0];
     private int gamePlaying = -1;
     // Where to go back to when the battle ends
@@ -211,7 +213,8 @@ final class CompanionView extends View {
         invalidate();
     }
 
-    void setPicture(boolean isWide, boolean isNoSlowdown) {
+    void setPicture(boolean isWide, boolean isNoSlowdown, int gameSize) {
+        size = gameSize;
         wide = isWide;
         noSlowdown = isNoSlowdown;
         invalidate();
@@ -694,9 +697,13 @@ final class CompanionView extends View {
                 + ". To bring this panel back, press "
                 + (panelButtons.isEmpty() ? "Back" : panelButtons + " or Back") + ".";
 
+        Btn[] sizes = new Btn[Settings.VIEWS.length];
+        for (int i = 0; i < sizes.length; i++) {
+            sizes[i] = new Btn(A_SIZE, i, Settings.SIZE_LABELS[i], null, i == size ? 1 : 0);
+        }
+        top = option(c, w, pad, top, "Game size on the top screen. Small matches the bottom screen.", sizes);
         top = option(c, w, pad, top,
-                "Widescreen shows more of the Golden Sun games at the sides (black sides in other games). "
-                        + "No slowdown keeps big spells and summons smooth.",
+                "Widescreen fills the space around the game. No slowdown keeps big spells smooth.",
                 new Btn(A_WIDE, 0, wide ? "Widescreen: on" : "Widescreen: off", null, wide ? 1 : 0),
                 new Btn(A_NO_SLOWDOWN, 0, noSlowdown ? "No slowdown: on" : "No slowdown: off", null,
                         noSlowdown ? 1 : 0));
@@ -711,10 +718,10 @@ final class CompanionView extends View {
 
     /** A row of buttons with an explanation under it. Returns the y below them. */
     private float option(Canvas c, float w, float pad, float top, String help, Btn... b) {
-        layoutRow(row(b), pad, w - pad, top, 42 * dp);
+        layoutRow(row(b), pad, w - pad, top, 38 * dp);
         text.setTextSize(12 * dp);
         text.setColor(TEXT_2);
-        return wrapText(c, help, pad, w - pad, top + 58 * dp, 15 * dp) + 14 * dp;
+        return wrapText(c, help, pad, w - pad, top + 54 * dp, 14 * dp) + 11 * dp;
     }
 
     private float layoutRowsFromBottom(List<List<Btn>> rows, float w, float h, float pad, float bh) {

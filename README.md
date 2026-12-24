@@ -6,7 +6,8 @@ The game runs on the top screen; the bottom screen shows a live companion panel:
 - **Field:** party HP, PP, level and Djinn, plus touch buttons for the Psynergy, Djinn, Items and Status menus, L/R shortcuts, fast forward and quick save/load.
 - **Psynergy:** the Psynergy button lists every party member's field Psynergy (names read from your ROM); tap one to use it.
 - **Battle:** the panel switches here by itself when a battle starts, and back to whatever was open when it ends. It shows every fighter's agility and place in the turn order (predicted from agility while you pick commands, locked in once the round starts), enemy HP and elemental weakness. Enemy info can be switched off.
-- **Widescreen:** fills a 16:9 screen by drawing 22 more columns on each side in towns, dungeons, battles and on the world map. The extra columns come from the room data the game already keeps in memory; the original 240 columns are untouched.
+- **Game size:** four sizes on the top screen; Small is about as big as the game looks on the Thor's bottom screen.
+- **Widescreen:** fills the space around the game with more of the scene, in towns, dungeons, battles and on the world map. The extra parts are drawn from the room data and artwork the game already keeps in memory; the original 240x160 picture is untouched.
 - **No slowdown:** runs the game's processor four times faster while screen, sound and timers keep their normal pace.
 - **Games:** keeps several games, each with its own save and save states.
 - **Screens:** swap the game and panel between the top and bottom screens, or turn the panel off to use another app on the bottom screen while you play (L3 toggles the panel, R3 swaps, Back also brings the panel back).

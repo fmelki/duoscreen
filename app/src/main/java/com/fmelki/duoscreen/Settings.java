@@ -132,6 +132,16 @@ final class Settings {
     static final int SCREENS_SWAPPED = 1;   // game on the bottom, panel on top
     static final int SCREENS_PANEL_OFF = 2; // game on top, bottom screen free for other apps
 
+    // ---------------------------------------------------------------- game size
+
+    /**
+     * Extra columns at each side and rows above and below, for a 16:9 screen. The smaller the game, the more
+     * room there is around it. On the Thor's 1080-line top screen these draw each game pixel 6.75, 6, 5 and
+     * 4.5 screen pixels wide; 4.5 there is as big as the game looks on the bottom screen.
+     */
+    static final int[][] VIEWS = {{22, 0}, {40, 10}, {72, 28}, {93, 40}};
+    static final String[] SIZE_LABELS = {"Full", "Large", "Medium", "Small"};
+
     // ---------------------------------------------------------------- state
 
     private final SharedPreferences prefs;
@@ -141,7 +151,8 @@ final class Settings {
     volatile int turboIndex;
     volatile boolean enemyInfo;
     volatile int screens;
-    volatile boolean wide;       // widescreen view
+    volatile boolean wide;       // fill the space around the game's own picture
+    volatile int size;           // game size on the top screen, an index into VIEWS
     volatile boolean noSlowdown; // faster game processor
 
     Settings(SharedPreferences prefs) {
@@ -150,6 +161,7 @@ final class Settings {
         turboIndex = clamp(prefs.getInt("turbo", DEFAULT_TURBO), TURBO_PERIODS.length);
         enemyInfo = prefs.getBoolean("enemyInfo", true);
         wide = prefs.getBoolean("wide", true);
+        size = clamp(prefs.getInt("size", 0), VIEWS.length);
         noSlowdown = prefs.getBoolean("noSlowdown", true);
         screens = clamp(prefs.getInt("screens", SCREENS_NORMAL), 3);
         String saved = prefs.getString("buttonMap", null);
@@ -292,6 +304,11 @@ final class Settings {
     void setEnemyInfo(boolean on) {
         enemyInfo = on;
         prefs.edit().putBoolean("enemyInfo", on).apply();
+    }
+
+    void setSize(int index) {
+        size = clamp(index, VIEWS.length);
+        prefs.edit().putInt("size", size).apply();
     }
 
     void setWide(boolean on) {
