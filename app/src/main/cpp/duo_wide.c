@@ -76,6 +76,10 @@ struct DuoWide {
 	struct GBAVideoRenderer* renderer;
 	void (*draw)(struct GBAVideoRenderer*, int);
 	int side, tall;
+	int left, right, top, bottom; // the added columns and rows; uneven where the view stops at a room's edge
+	int startX, startY;           // room position of the view's top left corner
+	int ghostsUntil, ghostsFrom;  // lines of the real screen that show sprites from the other end
+	int moved;                    // how far the camera went this frame
 	bool skip;
 	bool full;
 	bool scanned;
@@ -89,6 +93,7 @@ struct DuoWide {
 	// Room coordinates for each column of the row being drawn, when part of it lies past the room's edge
 	bool remapped;
 	int16_t rowX[MAX_COLUMNS], rowY[MAX_COLUMNS];
+	uint8_t rowPast[MAX_COLUMNS]; // how far past the edge a reflected pixel is
 	struct Edges roomEdge;      // of the room itself
 	struct Edges ownEdge[4];    // of backdrops that move on their own
 	int roomKey[4];             // the limits these were learned with
@@ -688,7 +693,7 @@ static int emptyShare(const DuoWide* w, int bg, bool column, int at) {
 
 /** Looks past each side of the screen for the place where a layer's artwork suddenly stops. */
 static void learnEdges(const DuoWide* w, int bg, int x, int y, struct Edges* e) {
-	const int most[4] = {-w->side, 240 + w->side, -w->tall, LINES + w->tall};
+	const int most[4] = {-w->left, 240 + w->right, -w->top, LINES + w->bottom};
 	for (int k = 0; k < 4; k++) {
 		bool column = k < 2;
 		int here = column ? x : y;
@@ -729,6 +734,9 @@ static void studyRoom(DuoWide* w) {
 		memset(w->ownEdge, 0, sizeof(w->ownEdge));
 		w->studied = 0;
 	}
+	int movedX = abs(w->camX - w->lastCamX);
+	int movedY = abs(w->camY - w->lastCamY);
+	w->moved = movedX > movedY ? movedX : movedY;
 	w->lastCamX = w->camX;
 	w->lastCamY = w->camY;
 	uint16_t dispcnt = io(w, 0);
@@ -807,6 +815,46 @@ static void studyRoom(DuoWide* w) {
 	}
 }
 
+static void aimSprites(DuoWide* w);
+
+static void setMargins(DuoWide* w, int left, int top) {
+	if (left == w->left && top == w->top && w->right == 2 * w->side - left && w->bottom == 2 * w->tall - top) {
+		return;
+	}
+	w->left = left;
+	w->right = 2 * w->side - left;
+	w->top = top;
+	w->bottom = 2 * w->tall - top;
+	aimSprites(w);
+}
+
+static int within(int v, int min, int max) {
+	return v < min ? min : (v > max ? max : v);
+}
+
+/** Where the view should start so it stays within the room, along one direction. */
+static int viewStart(int cam, int screen, int margin, int min, int max) {
+	int size = screen + 2 * margin;
+	int start = max - min <= size ? (min + max - size) / 2 // everything fits: stand still
+			: within(cam - margin, min, max - size);
+	return within(start, cam - 2 * margin, cam); // the game's own screen always stays in view
+}
+
+/** Stops the view at the room's edges; the party walks on towards the side of the picture. */
+static void aimView(DuoWide* w) {
+	int x = viewStart(w->camX, 240, w->side, w->minX, w->maxX);
+	int y = viewStart(w->camY, LINES, w->tall, w->minY, w->maxY);
+	if (w->studied > 24) {
+		// Limits can change along the way: glide over instead of jumping.
+		int step = w->moved + 3;
+		x = within(within(x, w->startX - step, w->startX + step), w->camX - 2 * w->side, w->camX);
+		y = within(within(y, w->startY - step, w->startY + step), w->camY - 2 * w->tall, w->camY);
+	}
+	w->startX = x;
+	w->startY = y;
+	setMargins(w, w->camX - x, w->camY - y);
+}
+
 static int reflectInto(int at, int min, int max) {
 	int size = max - min;
 	int d = at - min;
@@ -831,10 +879,15 @@ static void mapPastEdges(DuoWide* w, int y, int from, int to) {
 	for (int x = from; x < to; x++) {
 		int rx = w->camX + x;
 		int side = rx < w->minX ? 0 : (rx >= w->maxX ? 1 : -1);
+		int pastX = rx < w->minX ? w->minX - rx : (rx >= w->maxX ? rx - w->maxX + 1 : 0);
+		int pastY = ry < w->minY ? w->minY - ry : (ry >= w->maxY ? ry - w->maxY + 1 : 0);
+		int past = pastX > pastY ? pastX : pastY;
+		w->rowPast[x - from] = (uint8_t) (past > 255 ? 255 : past);
 		int k = side >= 0 && w->flat[side] ? side : (rowSide >= 0 && w->flat[rowSide] ? rowSide : -1);
 		if (k >= 0) {
 			w->rowX[x - from] = (int16_t) (w->flatX[k] - w->camX);
 			w->rowY[x - from] = (int16_t) (w->flatY[k] - w->camY);
+			w->rowPast[x - from] = 0;
 		} else {
 			w->rowX[x - from] = (int16_t) (reflectInto(rx, w->minX, w->maxX) - w->camX);
 			w->rowY[x - from] = (int16_t) (flipY - w->camY);
@@ -977,6 +1030,27 @@ static bool placedAbove(const DuoWide* w, int x, int y) {
 	return false;
 }
 
+/**
+ * A sprite far above or below the real screen comes around on its other end, as the console sees only 8 bits
+ * of y. Finds the lines where that can happen, so they can be drawn here instead.
+ */
+static void findGhosts(DuoWide* w) {
+	uint32_t now = w->gba->video.frameCounter;
+	w->ghostsUntil = 0;
+	w->ghostsFrom = LINES;
+	for (int i = 0; i < 256; i++) {
+		const struct Placed* p = &w->placed[i];
+		if (now - p->frame > 4) {
+			continue;
+		}
+		if (p->y < -96 && p->y + 256 < w->ghostsFrom) {
+			w->ghostsFrom = p->y + 256;
+		} else if (p->y > 192 && p->y - 192 > w->ghostsUntil) {
+			w->ghostsUntil = p->y - 192;
+		}
+	}
+}
+
 /** Fills in the sprite pixels for the columns from..to (exclusive) of line y. */
 static void objLine(const DuoWide* w, int y, int from, int to, struct ObjPixel* line) {
 	static const uint8_t W[3][4] = {{8, 16, 32, 64}, {16, 32, 32, 64}, {8, 8, 16, 32}};
@@ -1004,14 +1078,14 @@ static void objLine(const DuoWide* w, int y, int from, int to, struct ObjPixel* 
 		int bh = affine && (a & 0x200) ? oh * 2 : oh;
 		int oy = a & 0xFF;
 		int ox = b & 0x1FF;
-		if (oy >= 160 + w->tall || (oy > 128 && placedAbove(w, ox, oy))) {
+		if (oy >= 160 + w->bottom || (oy > 128 && placedAbove(w, ox, oy))) {
 			oy -= 256;
 		}
 		int row = y - oy;
 		if (row < 0 || row >= bh) {
 			continue;
 		}
-		if (ox >= 240 + WIDE_MAX_SIDE) {
+		if (ox >= 240 + w->right) {
 			ox -= 512;
 		}
 		if (ox >= to || ox + bw <= from) {
@@ -1198,7 +1272,7 @@ static uint32_t compose(const DuoWide* w, const uint16_t rows[4][MAX_COLUMNS], c
  * scenery's top edge pass the reflected line in `scenery`, while sprites and menus stay on row y.
  */
 static void drawRow(DuoWide* w, int y, int scenery, int from, int to, const int32_t aff[4][4], int window) {
-	uint32_t* out = &w->out[(y + w->tall) * (240 + 2 * w->side) + w->side];
+	uint32_t* out = &w->out[(y + w->top) * (240 + 2 * w->side) + w->left];
 	uint16_t dispcnt = io(w, 0);
 	if (dispcnt & 0x80) {
 		memset(out + from, 0, (size_t) (to - from) * sizeof(*out));
@@ -1252,6 +1326,12 @@ static void drawRow(DuoWide* w, int y, int scenery, int from, int to, const int3
 				int keep = past >= FADE ? 0 : 16 - past * 16 / FADE;
 				c = mix(c, compose(w, rows, order, prios, count, &objs[i], i, mask, loose), keep, 16 - keep);
 			}
+		}
+		if (w->remapped && w->rowPast[i]) {
+			// A map smaller than the picture: let the reflection sink into the dark, so it can't be mistaken for
+			// a place to go.
+			uint32_t keep = w->rowPast[i] < 48 ? 144 - w->rowPast[i] * 3 : 0;
+			c = ((((c & 0xFF00FF) * keep) >> 8) & 0xFF00FF) | ((((c & 0xFF00) * keep) >> 8) & 0xFF00);
 		}
 		out[x] = (c & 0xFFFFFF) | 0xFF000000;
 	}
@@ -1318,8 +1398,14 @@ static void startFrame(DuoWide* w) {
 	if (!(dispcnt & 0x80)) {
 		if ((dispcnt & 7) == 0 && findRoom(w)) {
 			w->mode = 1;
-			if (w->bounded) {
+			if (w->menu && w->haveKept) {
+				// The kept scenery was drawn from where the view is now.
+			} else if (w->bounded) {
 				studyRoom(w);
+				aimView(w);
+				findGhosts(w);
+			} else {
+				setMargins(w, w->side, w->tall);
 			}
 		} else if ((dispcnt & 7) == 2) {
 			w->mode = 2;
@@ -1327,6 +1413,13 @@ static void startFrame(DuoWide* w) {
 		} else if ((dispcnt & 7) == 1) {
 			w->mode = 3;
 		}
+	}
+	if (w->mode != 1 && (w->mode || !w->haveKept || w->keptMode != 1 || w->plainFor > 1)) {
+		setMargins(w, w->side, w->tall);
+	}
+	if (w->mode != 1 || !w->bounded) {
+		w->ghostsUntil = 0;
+		w->ghostsFrom = LINES;
 	}
 	w->shownMode = w->mode;
 	memset(w->seam, 0, sizeof(w->seam));
@@ -1364,13 +1457,13 @@ static void mapLine(const DuoWide* w, int y, int bg, int32_t out[4]) {
 
 static void blackRow(DuoWide* w, int y) {
 	int width = 240 + 2 * w->side;
-	memset(&w->out[(y + w->tall) * width], 0, (size_t) width * sizeof(uint32_t));
+	memset(&w->out[(y + w->top) * width], 0, (size_t) width * sizeof(uint32_t));
 }
 
 /** Darkens the reflected scenery towards the top, so it reads as a backdrop. The status box stays bright. */
 static void dimReflection(DuoWide* w, int y, int up) {
 	int width = 240 + 2 * w->side;
-	uint32_t* row = &w->out[(y + w->tall) * width];
+	uint32_t* row = &w->out[(y + w->top) * width];
 	uint16_t box[240] = {0};
 	if (y >= 0) {
 		w->regs = w->lineRegs[y];
@@ -1378,7 +1471,7 @@ static void dimReflection(DuoWide* w, int y, int up) {
 	}
 	int keep = 256 - up * 3;
 	for (int i = 0; i < width; i++) {
-		int x = i - w->side;
+		int x = i - w->left;
 		if (x >= 0 && x < 240 && (box[x] & SOLID)) {
 			continue;
 		}
@@ -1389,7 +1482,7 @@ static void dimReflection(DuoWide* w, int y, int up) {
 
 /** True while the opening or closing shutter of a battle covers line y (the status box sits further right). */
 static bool shut(const DuoWide* w, int y) {
-	const uint32_t* row = &w->out[(y + w->tall) * (240 + 2 * w->side) + w->side];
+	const uint32_t* row = &w->out[(y + w->top) * (240 + 2 * w->side) + w->left];
 	for (int x = 0; x < 72; x++) {
 		if (row[x < 32 ? x : x + 68] & 0xFFFFFF) {
 			return false;
@@ -1400,14 +1493,14 @@ static bool shut(const DuoWide* w, int y) {
 
 /** Everything above and below the real screen, once all of its lines are known. */
 static void finishFrame(DuoWide* w) {
-	int from = -w->side;
-	int to = 240 + w->side;
+	int from = -w->left;
+	int to = 240 + w->right;
 	if (w->mode != 3) {
-		for (int y = -w->tall; y < 160 + w->tall; y++) {
+		for (int y = -w->top; y < 160 + w->bottom; y++) {
 			if (y == 0) {
 				y = 160;
 			}
-			if (y >= 160 + w->tall) {
+			if (y >= 160 + w->bottom) {
 				break;
 			}
 			if (!w->mode) {
@@ -1426,7 +1519,7 @@ static void finishFrame(DuoWide* w) {
 	}
 	// Battle: the scenery sits in a window, with black above it. Extend it to the top of the picture and
 	// leave the message area at the bottom black.
-	for (int y = 160; y < 160 + w->tall; y++) {
+	for (int y = 160; y < 160 + w->bottom; y++) {
 		blackRow(w, y);
 	}
 	int top = 0;
@@ -1457,24 +1550,24 @@ static void finishFrame(DuoWide* w) {
 		}
 	}
 	if (top == 80) {
-		for (int y = -w->tall; y < 0; y++) {
+		for (int y = -w->top; y < 0; y++) {
 			blackRow(w, y); // the scene is opening or closing
 		}
 		return;
 	}
 	if (top > 24) {
-		for (int y = -w->tall; y < 0; y++) {
+		for (int y = -w->top; y < 0; y++) {
 			blackRow(w, y);
 		}
 		return;
 	}
 	if (shut(w, top + 8)) {
-		for (int y = -w->tall; y < 0; y++) {
+		for (int y = -w->top; y < 0; y++) {
 			blackRow(w, y); // still opening
 		}
 		return;
 	}
-	for (int y = -w->tall; y < top; y++) {
+	for (int y = -w->top; y < top; y++) {
 		int source = 2 * top - 1 - y;
 		w->regs = w->lineRegs[source];
 		open = windowMask(w, 120, source);
@@ -1533,11 +1626,11 @@ static void showKept(DuoWide* w) {
 	if (amount > 16) {
 		amount = 16;
 	}
-	for (int y = -w->tall; y < LINES + w->tall; y++) {
-		uint32_t* to = &w->out[(y + w->tall) * width];
-		const uint32_t* from = &w->kept[(y + w->tall) * width];
+	for (int y = -w->top; y < LINES + w->bottom; y++) {
+		uint32_t* to = &w->out[(y + w->top) * width];
+		const uint32_t* from = &w->kept[(y + w->top) * width];
 		for (int x = 0; x < width; x++) {
-			if (y >= 0 && y < LINES && x == w->side) {
+			if (y >= 0 && y < LINES && x == w->left) {
 				x += 240;
 			}
 			if (x >= width) {
@@ -1552,7 +1645,7 @@ static void showKept(DuoWide* w) {
 /** Fills the surroundings with a soft, dim glow of the screen's edges (a plain colour simply carries on). */
 static void showSoft(DuoWide* w, bool uniform) {
 	int width = 240 + 2 * w->side;
-	const uint32_t* middle = &w->out[w->tall * width + w->side];
+	const uint32_t* middle = &w->out[w->top * width + w->left];
 	static uint16_t soft[SOFT_H][SOFT_W][3];
 	for (int cy = 0; cy < SOFT_H; cy++) {
 		for (int cx = 0; cx < SOFT_W; cx++) {
@@ -1568,7 +1661,7 @@ static void showSoft(DuoWide* w, bool uniform) {
 			}
 		}
 	}
-	for (int y = -w->tall; y < LINES + w->tall; y++) {
+	for (int y = -w->top; y < LINES + w->bottom; y++) {
 		int my = y < 0 ? 0 : (y >= LINES ? LINES - 1 : y);
 		int outY = y < 0 ? -y : (y >= LINES ? y - LINES + 1 : 0);
 		int fy = my * 2 - 7; // in sixteenths of a cell, from the first cell's middle
@@ -1576,11 +1669,11 @@ static void showSoft(DuoWide* w, bool uniform) {
 		int cy = fy >> 4;
 		int ny = cy < SOFT_H - 1 ? cy + 1 : cy;
 		fy &= 15;
-		for (int x = -w->side; x < 240 + w->side; x++) {
+		for (int x = -w->left; x < 240 + w->right; x++) {
 			if (!outY && x == 0) {
 				x = 240;
 			}
-			if (x >= 240 + w->side) {
+			if (x >= 240 + w->right) {
 				break;
 			}
 			int mx = x < 0 ? 0 : (x >= 240 ? 239 : x);
@@ -1598,7 +1691,7 @@ static void showSoft(DuoWide* w, bool uniform) {
 				uint32_t down = (uint32_t) (soft[ny][cx][k] * (16 - fx) + soft[ny][nx][k] * fx);
 				c |= (((up * (uint32_t) (16 - fy) + down * (uint32_t) fy) * (uint32_t) light) >> 16) << (k * 8);
 			}
-			w->out[(y + w->tall) * width + x + w->side] = c;
+			w->out[(y + w->top) * width + x + w->left] = c;
 		}
 	}
 }
@@ -1624,7 +1717,7 @@ static bool menuCovers(DuoWide* w) {
 /** The last step of a frame: keeps good scenery, and fills in where there's none. */
 static void settleFrame(DuoWide* w) {
 	int width = 240 + 2 * w->side;
-	const uint32_t* middle = &w->out[w->tall * width + w->side];
+	const uint32_t* middle = &w->out[w->top * width + w->left];
 	bool uniform = true;
 	for (int y = 0; y < LINES && uniform; y++) {
 		for (int x = 0; x < 240; x++) {
@@ -1684,7 +1777,7 @@ static void settleFrame(DuoWide* w) {
 	}
 	if (w->haveKept && !w->menu) {
 		// Still the same view, apart from the boxes on top?
-		const uint32_t* before = &w->kept[w->tall * width + w->side];
+		const uint32_t* before = &w->kept[w->top * width + w->left];
 		int same = 0;
 		for (int y = 1; y < LINES; y += 4) {
 			for (int x = 1; x < 240; x += 4) {
@@ -1736,14 +1829,14 @@ static void drawLine(struct GBAVideoRenderer* renderer, int y) {
 		// Battle layers swap jobs from one frame to the next, so wait until the whole frame is known.
 	} else if (!w->mode) {
 		blackRow(w, y);
-	} else if (w->full) {
-		drawRow(w, y, y, -w->side, 240 + w->side, lines, -1);
+	} else if (w->full || (w->mode == 1 && (y < w->ghostsUntil || y >= w->ghostsFrom))) {
+		drawRow(w, y, y, -w->left, 240 + w->right, lines, -1);
 	} else {
-		drawRow(w, y, y, -w->side, 0, lines, -1);
-		drawRow(w, y, y, 240, 240 + w->side, lines, -1);
+		drawRow(w, y, y, -w->left, 0, lines, -1);
+		drawRow(w, y, y, 240, 240 + w->right, lines, -1);
 	}
-	uint32_t* middle = &w->out[(y + w->tall) * (240 + 2 * w->side) + w->side];
-	if (!w->full || !w->mode) {
+	uint32_t* middle = &w->out[(y + w->top) * (240 + 2 * w->side) + w->left];
+	if (!w->mode || (!w->full && !(w->mode == 1 && (y < w->ghostsUntil || y >= w->ghostsFrom)))) {
 		memcpy(middle, &sw->outputBuffer[sw->outputBufferStride * y], 240 * sizeof(uint32_t));
 	}
 	if (y == LINES - 1) {
@@ -1753,13 +1846,13 @@ static void drawLine(struct GBAVideoRenderer* renderer, int y) {
 				w->regs = w->lineRegs[line];
 				lines = (const int32_t (*)[4]) w->lineAff[line];
 				if (shut(w, line)) {
-					uint32_t* row = &w->out[(line + w->tall) * (240 + 2 * w->side)];
-					memset(row, 0, (size_t) w->side * sizeof(*row));
-					memset(row + w->side + 240, 0, (size_t) w->side * sizeof(*row));
+					uint32_t* row = &w->out[(line + w->top) * (240 + 2 * w->side)];
+					memset(row, 0, (size_t) w->left * sizeof(*row));
+					memset(row + w->left + 240, 0, (size_t) w->right * sizeof(*row));
 					continue;
 				}
-				drawRow(w, line, line, -w->side, 0, lines, -1);
-				drawRow(w, line, line, 240, 240 + w->side, lines, -1);
+				drawRow(w, line, line, -w->left, 0, lines, -1);
+				drawRow(w, line, line, 240, 240 + w->right, lines, -1);
 			}
 		}
 		if (w->tall) {
@@ -1931,11 +2024,11 @@ static void placeSprite(struct ARMCore* cpu, int immediate) {
 			if (y <= -64) {
 				y += 256;
 			}
-			if (x <= -w->side - 64) {
+			if (x <= -w->left - 64) {
 				x += 512;
 			}
 		}
-		bool hidden = x >= 240 + w->side || x <= -w->side - 64 || y >= 160 + w->tall || y <= -w->tall - 64;
+		bool hidden = x >= 240 + w->right || x <= -w->left - 64 || y >= 160 + w->bottom || y <= -w->top - 64;
 		cpu->cpsr.n = !hidden; // "greater than" is taken when hidden
 		cpu->cpsr.v = 0;
 		cpu->cpsr.z = 0;
@@ -1986,33 +2079,44 @@ static void patchSpriteChecks(DuoWide* w, int side, int tall) {
 			}
 		}
 	}
+	setMargins(w, side, tall);
+	aimSprites(w);
+	for (int i = 0; i < w->siteCount; i++) {
+		uint32_t off = w->sites[i].off;
+		if (w->sites[i].kind == 3) {
+			// Both checks happen in placeSprite, which also notes the full position.
+			patch16(gba, off + 2, side ? 0x46C0 : w->sites[i].skip); // nop, or the original branch
+			patch16(gba, off + 4, side ? 0xBE00 | SPRITE_MARK : w->sites[i].compare);
+		} else if (w->sites[i].kind == 5) {
+			patch16(gba, off, side ? 0xBE00 | SPRITE_MARK : w->sites[i].skip);
+		}
+	}
+}
+
+/** Sets the game's limits for showing people and things to the current margins. */
+static void aimSprites(DuoWide* w) {
+	struct GBA* gba = w->gba;
 	for (int i = 0; i < w->siteCount; i++) {
 		uint32_t off = w->sites[i].off;
 		switch (w->sites[i].kind) {
 		case 2:
-			patch32(gba, off + 8, (uint32_t) -((32 + tall) << 16));
-			patch32(gba, off + 12, ((uint32_t) (224 + tall) << 16) - 1);
+			patch32(gba, off + 8, (uint32_t) -((32 + w->top) << 16));
+			patch32(gba, off + 12, ((uint32_t) (224 + w->bottom) << 16) - 1);
 			// Fall through
 		case 1:
-			patch32(gba, off, ((uint32_t) (32 + side) << 16) - 1);
-			patch32(gba, off + 4, ((uint32_t) (304 + 2 * side) << 16) - 2);
-			break;
-		case 3:
-			// Both checks happen in placeSprite, which also notes the full position.
-			patch16(gba, off + 2, side ? 0x46C0 : w->sites[i].skip); // nop, or the original branch
-			patch16(gba, off + 4, side ? 0xBE00 | SPRITE_MARK : w->sites[i].compare);
-			break;
-		case 5:
-			patch16(gba, off, side ? 0xBE00 | SPRITE_MARK : w->sites[i].skip);
+			patch32(gba, off, ((uint32_t) (32 + w->left) << 16) - 1);
+			patch32(gba, off + 4, ((uint32_t) (304 + w->left + w->right) << 16) - 2);
 			break;
 		case 4:
-			patch16(gba, off, (uint16_t) ((rom16(gba, off) & 0xFF00) | (152 + side)));
-			patch16(gba, off + 2, (uint16_t) ((rom16(gba, off + 2) & 0xFF00) | (32 + side)));
-			if ((rom16(gba, off + 14) & 0xF8FF) >= 0x3020 && (rom16(gba, off + 14) & 0xF800) == 0x3000
-					&& (rom16(gba, off + 16) & 0xF800) == 0x2800) {
-				int limit = 240 + tall;
-				patch16(gba, off + 14, (uint16_t) ((rom16(gba, off + 14) & 0xFF00) | (32 + (tall > 24 ? 24 : tall))));
-				patch16(gba, off + 16, (uint16_t) ((rom16(gba, off + 16) & 0xFF00) | (limit > 255 ? 255 : limit)));
+			patch16(gba, off, (uint16_t) ((rom16(gba, off) & 0xFF00) | (152 + (w->left + w->right) / 2)));
+			patch16(gba, off + 2, (uint16_t) ((rom16(gba, off + 2) & 0xFF00) | (32 + w->left)));
+			if ((rom16(gba, off + 14) & 0xF800) == 0x3000 && (rom16(gba, off + 16) & 0xF800) == 0x2800) {
+				// Eight bits hold at most 255, so share the room between both ends.
+				int lowest = 159 + w->bottom > 223 ? 223 : 159 + w->bottom;
+				int above = 32 + w->top > 255 - lowest ? 255 - lowest : 32 + w->top;
+				int limit = above + 208 + w->bottom > 255 ? 255 : above + 208 + w->bottom;
+				patch16(gba, off + 14, (uint16_t) ((rom16(gba, off + 14) & 0xFF00) | above));
+				patch16(gba, off + 16, (uint16_t) ((rom16(gba, off + 16) & 0xFF00) | limit));
 			}
 			break;
 		}
@@ -2117,6 +2221,11 @@ int wide_mode(DuoWide* w) {
 }
 
 #ifdef DUO_WIDE_TEST
+void wide_test_margins(int* o) {
+	o[0] = s_wide->left;
+	o[1] = s_wide->top;
+}
+
 void wide_test_flat(int* o) {
 	for (int k = 0; k < 4; k++) {
 		o[k * 3] = s_wide->flat[k];
