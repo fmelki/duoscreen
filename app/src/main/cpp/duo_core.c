@@ -144,6 +144,21 @@ const uint32_t* duo_view_framebuffer(DuoCore* duo, int* width, int* height) {
 	return wide_enabled(duo->wide) ? wide_frame(duo->wide) : NULL;
 }
 
+bool duo_world_state(DuoCore* duo, int32_t out[4]) {
+	if (!duo->wide) {
+		duo->wide = wide_open(duo->core->board, duo_open_helper, duo);
+	}
+	return duo->wide && wide_world_state(duo->wide, out);
+}
+
+bool duo_world_row(DuoCore* duo, int row, uint32_t* out) {
+	return duo->wide && wide_world_row(duo->wide, row, out);
+}
+
+bool duo_world_view(DuoCore* duo, int x, int y, int step, int width, int height, uint32_t* out) {
+	return duo->wide && wide_world_view(duo->wide, x, y, step, width, height, out);
+}
+
 int duo_wide_mode(DuoCore* duo) {
 	return wide_mode(duo->wide);
 }

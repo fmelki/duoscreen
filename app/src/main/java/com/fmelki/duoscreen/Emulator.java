@@ -38,6 +38,12 @@ final class Emulator {
     static native boolean nativeGetViewFrame(int[] argb);
     /** Runs the game's processor this many times faster (1 = the real console), which removes slowdown. */
     static native void nativeSetCpuBoost(int times);
+    /** While the world map is on screen: x, y (in map pixels, 0-8191) and a number that changes with the map. */
+    static native boolean nativeWorldState(int[] out);
+    /** Draws row 0-31 of the whole world into a 1024x1024 picture. */
+    static native boolean nativeWorldRow(int row, int[] argb);
+    /** Draws part of the world in detail, taking every step-th pixel. At most 512x512. */
+    static native boolean nativeWorldView(int x, int y, int step, int width, int height, int[] argb);
     static native int nativeAudioRate();
     /** Resamples game audio to the device's own output rate. */
     static native void nativeSetOutputRate(int rate);

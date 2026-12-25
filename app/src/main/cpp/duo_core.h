@@ -53,6 +53,11 @@ const uint32_t* duo_view_framebuffer(DuoCore*, int* width, int* height); // NULL
 void duo_skip_view(DuoCore*, bool skip); // don't draw the extra parts of frames that won't be shown
 int duo_wide_mode(DuoCore*);             // 0 = black surroundings this frame
 
+// The world map for the second screen; see duo_wide.h.
+bool duo_world_state(DuoCore*, int32_t out[4]);
+bool duo_world_row(DuoCore*, int row, uint32_t* out);
+bool duo_world_view(DuoCore*, int x, int y, int step, int width, int height, uint32_t* out);
+
 unsigned duo_audio_rate(DuoCore*);
 // Resample to the device's output rate (e.g. 48000). After this, duo_audio_rate returns that rate.
 void duo_set_output_rate(DuoCore*, unsigned rate);

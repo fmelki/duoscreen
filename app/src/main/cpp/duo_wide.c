@@ -1363,6 +1363,123 @@ static void drawLine(struct GBAVideoRenderer* renderer, int y) {
 	}
 }
 
+// ---------------------------------------------------------------- the world map for the second screen
+
+bool wide_world_state(DuoWide* w, int32_t out[4]) {
+	struct World* m = &w->world;
+	w->regs = w->gba->memory.io;
+	if ((io(w, 0) & 0x87) != 2) {
+		return false;
+	}
+	if (!m->searched) {
+		findWorldLoader(w);
+	}
+	uint32_t x = 0, y = 0;
+	if (!m->unpack || !readState(w, m->pointerAt, &m->state) || !readState(w, m->state + 0xE4, &x)
+			|| !readState(w, m->state + 0xE8, &y)) {
+		return false;
+	}
+	// The game counts two units to a map pixel.
+	out[0] = (int32_t) (x >> 17);
+	out[1] = (int32_t) (y >> 17);
+	const int32_t at[4] = {out[0] << 8, out[1] << 8, 0, 0};
+	readWorld(w, at);
+	if (!m->ready) {
+		return false;
+	}
+	uint32_t hash = 2166136261u ^ m->table;
+	for (int i = 0; i < 1024; i++) {
+		hash = (hash ^ (uint32_t) chunkAt(w, i & 31, i >> 5)) * 16777619u;
+	}
+	out[2] = (int32_t) hash;
+	return true;
+}
+
+/** The average colour of each of a layer's 256 tiles, and how much of the tile is filled (0-64). */
+static void averageTiles(const DuoWide* w, uint16_t cnt, uint32_t* color, uint8_t* filled) {
+	uint32_t base = ((cnt >> 2) & 3) * 0x4000;
+	for (int t = 0; t < 256; t++) {
+		uint32_t sum[3] = {0, 0, 0};
+		int n = 0;
+		for (int i = 0; i < 64; i++) {
+			int idx = vr8(w, (base + t * 64 + i) & 0xFFFF);
+			if (idx) {
+				uint32_t c = mColorFrom555(w->gba->video.palette[idx] & 0x7FFF);
+				sum[0] += c & 0xFF;
+				sum[1] += (c >> 8) & 0xFF;
+				sum[2] += (c >> 16) & 0xFF;
+				n++;
+			}
+		}
+		filled[t] = (uint8_t) n;
+		color[t] = n ? (sum[0] / n) | ((sum[1] / n) << 8) | ((sum[2] / n) << 16) : 0;
+	}
+}
+
+bool wide_world_row(DuoWide* w, int cy, uint32_t* out) {
+	struct World* m = &w->world;
+	w->regs = w->gba->memory.io;
+	if ((io(w, 0) & 0x87) != 2 || !m->ready) {
+		return false;
+	}
+	static const int bgs[2] = {3, 2}; // ground, then what stands on it
+	uint32_t cells[CHUNK_CELLS];
+	for (int k = 0; k < 2; k++) {
+		uint16_t cnt = io(w, 0x08 + bgs[k] * 2);
+		int layer = (((cnt >> 8) & 31) - 8) >> 1;
+		uint32_t color[256];
+		uint8_t filled[256];
+		averageTiles(w, cnt, color, filled);
+		for (int cx = 0; cx < 32; cx++) {
+			uint32_t entry = (m->table & 0x1FFFFFF) + ((uint32_t) chunkAt(w, cx, cy) + (uint32_t) layer * 0x400) * 4;
+			uint32_t offset = entry + 4 <= w->gba->memory.romSize ? rom32(w->gba, entry) : 0;
+			memset(cells, 0, sizeof(cells));
+			if (offset && !unpackChunk(w, m->table + offset, cells)) {
+				return false;
+			}
+			for (int i = 0; i < 1024; i++) {
+				int tx = i & 31;
+				int ty = i >> 5;
+				uint32_t cell = cells[(ty >> 1) * 16 + (tx >> 1)] & 0xFFFF;
+				int t = ((const uint8_t*) w->gba->memory.wram)[(ROOM_MAP + cell * 4 + (ty & 1) * 2 + (tx & 1)) & 0x3FFFF];
+				uint32_t* o = &out[ty * 1024 + cx * 32 + tx];
+				uint32_t under = k ? *o : 0;
+				uint32_t mixed = 0;
+				for (int s = 0; s < 24; s += 8) {
+					mixed |= ((((under >> s) & 0xFF) * (64 - filled[t]) + ((color[t] >> s) & 0xFF) * filled[t]) / 64) << s;
+				}
+				*o = mixed | 0xFF000000;
+			}
+		}
+	}
+	return true;
+}
+
+bool wide_world_view(DuoWide* w, int x, int y, int step, int width, int height, uint32_t* out) {
+	struct World* m = &w->world;
+	w->regs = w->gba->memory.io;
+	if ((io(w, 0) & 0x87) != 2 || !m->ready) {
+		return false;
+	}
+	static const int bgs[2] = {3, 2};
+	for (int k = 0; k < 2; k++) {
+		uint16_t cnt = io(w, 0x08 + bgs[k] * 2);
+		const uint32_t* cells = NULL;
+		int piece = -1;
+		for (int row = 0; row < height; row++) {
+			for (int col = 0; col < width; col++) {
+				uint16_t c = worldPixel(w, cnt, x + col * step, y + row * step, &cells, &piece);
+				if (c & SOLID) {
+					out[row * width + col] = mColorFrom555(c & 0x7FFF) | 0xFF000000;
+				} else if (!k) {
+					out[row * width + col] = 0xFF000000;
+				}
+			}
+		}
+	}
+	return true;
+}
+
 // ---------------------------------------------------------------- showing sprites past the old screen edge
 
 static void patch16(struct GBA* gba, uint32_t off, uint16_t value) {

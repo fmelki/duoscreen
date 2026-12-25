@@ -153,6 +153,51 @@ JNIEXPORT void JNICALL FN(nativeSkipView)(JNIEnv* env, jclass cls, jboolean skip
 	}
 }
 
+// Swaps red and blue in place: the core's colours to Android's.
+static void to_argb(uint32_t* px, int n) {
+	for (int i = 0; i < n; ++i) {
+		uint32_t c = px[i];
+		px[i] = 0xFF000000u | ((c & 0xFFu) << 16) | (c & 0xFF00u) | ((c >> 16) & 0xFFu);
+	}
+}
+
+JNIEXPORT jboolean JNICALL FN(nativeWorldState)(JNIEnv* env, jclass cls, jintArray out) {
+	(void) cls;
+	int32_t v[4] = {0, 0, 0, 0};
+	if (!g_duo || !duo_world_state(g_duo, v)) {
+		return JNI_FALSE;
+	}
+	jint j[3] = {v[0], v[1], v[2]};
+	(*env)->SetIntArrayRegion(env, out, 0, 3, j);
+	return JNI_TRUE;
+}
+
+// Fills row (0-31) of the 1024x1024 world picture.
+JNIEXPORT jboolean JNICALL FN(nativeWorldRow)(JNIEnv* env, jclass cls, jint row, jintArray out) {
+	(void) cls;
+	static uint32_t px[1024 * 32];
+	if (!g_duo || row < 0 || row > 31 || (*env)->GetArrayLength(env, out) < 1024 * 1024 || !duo_world_row(g_duo, row, px)) {
+		return JNI_FALSE;
+	}
+	to_argb(px, 1024 * 32);
+	(*env)->SetIntArrayRegion(env, out, row * 1024 * 32, 1024 * 32, (const jint*) px);
+	return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL FN(nativeWorldView)(JNIEnv* env, jclass cls, jint x, jint y, jint step, jint width,
+		jint height, jintArray out) {
+	(void) cls;
+	static uint32_t px[512 * 512];
+	if (!g_duo || width < 1 || height < 1 || width > 512 || height > 512
+			|| (*env)->GetArrayLength(env, out) < width * height
+			|| !duo_world_view(g_duo, x, y, step, width, height, px)) {
+		return JNI_FALSE;
+	}
+	to_argb(px, width * height);
+	(*env)->SetIntArrayRegion(env, out, 0, width * height, (const jint*) px);
+	return JNI_TRUE;
+}
+
 JNIEXPORT void JNICALL FN(nativeSetCpuBoost)(JNIEnv* env, jclass cls, jint times) {
 	(void) env; (void) cls;
 	if (g_duo) {

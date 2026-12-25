@@ -153,6 +153,7 @@ final class Settings {
     volatile int screens;
     volatile boolean wide;       // fill the space around the game's own picture
     volatile int size;           // game size on the top screen, an index into VIEWS
+    volatile boolean allNames;   // map: every place name, or only visited places
     volatile boolean noSlowdown; // faster game processor
 
     Settings(SharedPreferences prefs) {
@@ -162,6 +163,7 @@ final class Settings {
         enemyInfo = prefs.getBoolean("enemyInfo", true);
         wide = prefs.getBoolean("wide", true);
         size = clamp(prefs.getInt("size", 0), VIEWS.length);
+        allNames = prefs.getBoolean("allNames", true);
         noSlowdown = prefs.getBoolean("noSlowdown", true);
         screens = clamp(prefs.getInt("screens", SCREENS_NORMAL), 3);
         String saved = prefs.getString("buttonMap", null);
@@ -309,6 +311,11 @@ final class Settings {
     void setSize(int index) {
         size = clamp(index, VIEWS.length);
         prefs.edit().putInt("size", size).apply();
+    }
+
+    void setAllNames(boolean on) {
+        allNames = on;
+        prefs.edit().putBoolean("allNames", on).apply();
     }
 
     void setWide(boolean on) {

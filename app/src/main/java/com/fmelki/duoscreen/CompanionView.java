@@ -50,6 +50,8 @@ final class CompanionView extends View {
     static final int A_ADD_GAME = 36;
     static final int A_WIDE = 37;
     static final int A_NO_SLOWDOWN = 38;
+    static final int A_NAMES = 40;          // show all place names, or only visited ones
+    private static final int T_ZOOM = 31;   // map close-up on or off, handled here
     static final int A_SIZE = 39;           // arg: index into Settings.VIEWS
     static final int NO_BUTTON = Integer.MIN_VALUE;
     private static final int T_PAGE = 30;   // tab press, handled here
@@ -61,6 +63,7 @@ final class CompanionView extends View {
     static final int PAGE_SCREENS = 4;
     static final int PAGE_PSYNERGY = 5;
     static final int PAGE_GAMES = 6;
+    static final int PAGE_MAP = 7;
 
     static final int SLOTS = 6; // slot 0 is the quick-save slot
 
@@ -111,6 +114,7 @@ final class CompanionView extends View {
     private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pixels = new Paint();
+    private final Paint smooth = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final RectF tmp = new RectF();
     private final List<Btn> buttons = new ArrayList<>();
     private final float dp;
@@ -148,6 +152,20 @@ final class CompanionView extends View {
     private boolean battleShown;
     private int pageBeforeBattle = PAGE_MAIN;
     private float scrollBeforeBattle;
+    // World map
+    private Bitmap worldImage;
+    private Bitmap closeUp;
+    private int closeX;
+    private int closeY;
+    private boolean outside;
+    private int mapX;
+    private int mapY;
+    private float heading = -90;            // degrees, 0 = right
+    private volatile boolean zoomed;
+    private boolean allNames = true;
+    private WorldMap.Place[] places = new WorldMap.Place[0];
+    private java.util.Set<Integer> visited = new java.util.HashSet<>();
+    private int pageBeforeMap = PAGE_MAIN;
     private int confirmSlot = -1;
     private long confirmUntil;
     private Btn pressed;
@@ -185,6 +203,68 @@ final class CompanionView extends View {
         invalidate();
     }
 
+    /** The party moved on the world map, or came out onto it or left it. */
+    void setWorld(boolean isOutside, int x, int y) {
+        float dx = x - mapX;
+        float dy = y - mapY;
+        if (outside && (dx != 0 || dy != 0) && Math.abs(dx) + Math.abs(dy) < 200) {
+            heading = (float) Math.toDegrees(Math.atan2(dy, dx));
+        }
+        mapX = x;
+        mapY = y;
+        if (isOutside != outside) {
+            outside = isOutside;
+            // Bring the map up when stepping outside, and go back when walking into a town. During a battle,
+            // change what the battle returns to instead.
+            int current = battleShown ? pageBeforeBattle : page;
+            int next = current;
+            if (outside && (current == PAGE_MAIN || current == PAGE_PSYNERGY)) {
+                pageBeforeMap = current;
+                next = PAGE_MAP;
+            } else if (!outside && current == PAGE_MAP) {
+                next = pageBeforeMap;
+            }
+            if (battleShown) {
+                pageBeforeBattle = next;
+            } else {
+                goTo(next, 0);
+            }
+        }
+        if (page == PAGE_MAP) {
+            invalidate();
+        }
+    }
+
+    void setWorldImage(Bitmap image) {
+        worldImage = image;
+        invalidate();
+    }
+
+    void setCloseUp(Bitmap image, int x, int y) {
+        closeUp = image;
+        closeX = x;
+        closeY = y;
+        invalidate();
+    }
+
+    void setPlaces(WorldMap.Place[] list, java.util.Set<Integer> been, boolean showAll) {
+        places = list;
+        visited = been;
+        allNames = showAll;
+        invalidate();
+    }
+
+    /** True while the close-up is showing (or has to, because the party is somewhere off the main map). */
+    boolean wantsCloseUp() {
+        return page == PAGE_MAP && (zoomed || !onMainMap());
+    }
+
+    private boolean onMainMap() {
+        int x = mapX >> 3;
+        int y = mapY >> 3;
+        return x >= WorldMap.LEFT && x < WorldMap.RIGHT && y >= WorldMap.TOP && y < WorldMap.BOTTOM;
+    }
+
     private void goTo(int newPage, float scroll) {
         scrollY = scroll;
         if (page == newPage) {
@@ -201,7 +281,8 @@ final class CompanionView extends View {
 
     /** The open page and the one to return to after a battle, for carrying over to a new panel. */
     int[] pages() {
-        return new int[] {page, battleShown ? 1 : 0, pageBeforeBattle, (int) scrollY, (int) scrollBeforeBattle};
+        return new int[] {page, battleShown ? 1 : 0, pageBeforeBattle, (int) scrollY, (int) scrollBeforeBattle,
+            pageBeforeMap, outside ? 1 : 0, zoomed ? 1 : 0, mapX, mapY};
     }
 
     void restorePages(int[] p) {
@@ -210,6 +291,11 @@ final class CompanionView extends View {
         pageBeforeBattle = p[2];
         scrollY = p[3];
         scrollBeforeBattle = p[4];
+        pageBeforeMap = p[5];
+        outside = p[6] != 0;
+        zoomed = p[7] != 0;
+        mapX = p[8];
+        mapY = p[9];
         invalidate();
     }
 
@@ -302,6 +388,9 @@ final class CompanionView extends View {
             case PAGE_SCREENS:
                 drawScreensPage(c, w, h, pad);
                 break;
+            case PAGE_MAP:
+                drawMap(c, w, h, pad);
+                break;
             case PAGE_GAMES:
                 drawGames(c, w, h, pad);
                 break;
@@ -336,7 +425,12 @@ final class CompanionView extends View {
         } else {
             rows.add(row(new Btn(T_PAGE, PAGE_PSYNERGY, "Psynergy", null, 0), new Btn(A_DJINN, 0, "Djinn", null, 0),
                     new Btn(A_ITEMS, 0, "Items", null, 0), new Btn(A_STATUS, 0, "Status", null, 0)));
-            rows.add(row(new Btn(A_L, 0, "L shortcut", null, 0), new Btn(A_R, 0, "R shortcut", null, 0), fast));
+            List<Btn> middle = row(new Btn(A_L, 0, "L shortcut", null, 0), new Btn(A_R, 0, "R shortcut", null, 0));
+            if (worldImage != null || outside) {
+                middle.add(new Btn(T_PAGE, PAGE_MAP, "Map", null, 0));
+            }
+            middle.add(fast);
+            rows.add(middle);
             rows.add(row(new Btn(A_QUICK_SAVE, 0, "Quick save", null, 0), new Btn(A_QUICK_LOAD, 0, "Quick load", null, 0),
                     enemies, settings));
         }
@@ -652,6 +746,157 @@ final class CompanionView extends View {
             fill.setColor(TEXT_3);
             c.drawRoundRect(tmp, 2 * dp, 2 * dp, fill);
         }
+    }
+
+    private void drawMap(Canvas c, float w, float h, float pad) {
+        float bh = 42 * dp;
+        boolean close = zoomed || !onMainMap();
+        List<Btn> bar = row(new Btn(T_PAGE, PAGE_MAIN, "Back", null, 0),
+                new Btn(T_PAGE, PAGE_PSYNERGY, "Psynergy", null, 0),
+                new Btn(T_ZOOM, 0, close ? "Whole world" : "Close-up", null, 0));
+        if (places.length > 0) {
+            bar.add(new Btn(A_NAMES, 0, allNames ? "Names: all" : "Names: visited", null, allNames ? 1 : 0));
+        }
+        layoutRow(bar, pad, w - pad, pad, bh);
+        float quickTop = h - pad - 46 * dp;
+        layoutRow(quickRow(), pad, w - pad, quickTop, 46 * dp);
+
+        android.graphics.RectF area = new android.graphics.RectF(pad, pad + bh + 8 * dp, w - pad, quickTop - 8 * dp);
+        fill.setColor(WorldMap.OUTSIDE_COLOR);
+        c.drawRoundRect(area, 10 * dp, 10 * dp, fill);
+        Bitmap image = close ? closeUp : worldImage;
+        if (image == null) {
+            centerText(c, outside ? "Drawing the map…" : "Step out onto the world map to see it here",
+                    w / 2, area.centerY(), 14, TEXT_2);
+            return;
+        }
+        // Map pixels (0-8191) shown at the area's top left, and how big one of them is on the panel.
+        float left;
+        float top;
+        float scale;
+        if (close) {
+            float vw = WorldMap.VIEW_W * WorldMap.VIEW_STEP;
+            float vh = WorldMap.VIEW_H * WorldMap.VIEW_STEP;
+            scale = Math.max(area.width() / vw, area.height() / vh);
+            left = closeX + (vw - area.width() / scale) / 2;
+            top = closeY + (vh - area.height() / scale) / 2;
+        } else {
+            float vw = (WorldMap.RIGHT - WorldMap.LEFT) * 8f;
+            float vh = (WorldMap.BOTTOM - WorldMap.TOP) * 8f;
+            scale = Math.min(area.width() / vw, area.height() / vh);
+            left = WorldMap.LEFT * 8 - (area.width() / scale - vw) / 2;
+            top = WorldMap.TOP * 8 - (area.height() / scale - vh) / 2;
+        }
+        c.save();
+        c.clipRect(area);
+        float ox = area.left - left * scale;
+        float oy = area.top - top * scale;
+        if (close) {
+            float s = WorldMap.VIEW_STEP * scale;
+            tmp.set(ox + closeX * scale, oy + closeY * scale,
+                    ox + closeX * scale + image.getWidth() * s, oy + closeY * scale + image.getHeight() * s);
+            c.drawBitmap(image, null, tmp, smooth);
+        } else {
+            android.graphics.Rect src = new android.graphics.Rect(WorldMap.LEFT, WorldMap.TOP, WorldMap.RIGHT, WorldMap.BOTTOM);
+            tmp.set(ox + WorldMap.LEFT * 8 * scale, oy + WorldMap.TOP * 8 * scale,
+                    ox + WorldMap.RIGHT * 8 * scale, oy + WorldMap.BOTTOM * 8 * scale);
+            c.drawBitmap(image, src, tmp, smooth);
+        }
+        float px = ox + mapX * scale;
+        float py = oy + mapY * scale;
+        drawPlaces(c, area, ox, oy, scale, close, px, py);
+        drawParty(c, px, py);
+        c.restore();
+    }
+
+    private void drawPlaces(Canvas c, android.graphics.RectF area, float ox, float oy, float scale, boolean close,
+                            float px, float py) {
+        float r = (close ? 5 : 3) * dp;
+        for (int i = 0; i < places.length; i++) {
+            float x = ox + places[i].x * 8 * scale;
+            float y = oy + places[i].y * 8 * scale;
+            if (!area.contains(x, y)) {
+                continue;
+            }
+            fill.setColor(0xFF000000);
+            c.drawCircle(x, y, r + 1.5f * dp, fill);
+            fill.setColor(visited.contains(i) ? GREEN : TEXT);
+            c.drawCircle(x, y, r, fill);
+        }
+        // Names go on nearest first, and any that would overlap are left off.
+        List<Integer> order = new ArrayList<>();
+        for (int i = 0; i < places.length; i++) {
+            if (allNames || visited.contains(i)) {
+                order.add(i);
+            }
+        }
+        order.sort((a, b) -> Long.compare(distance(places[a]), distance(places[b])));
+        List<android.graphics.RectF> used = new ArrayList<>();
+        used.add(new android.graphics.RectF(px - 11 * dp, py - 11 * dp, px + 11 * dp, py + 11 * dp));
+        text.setTextSize((close ? 13 : 10) * dp);
+        bold(true);
+        android.graphics.Paint.FontMetrics fm = text.getFontMetrics();
+        java.util.Set<String> shown = new java.util.HashSet<>();
+        for (int i : order) {
+            float x = ox + places[i].x * 8 * scale;
+            float y = oy + places[i].y * 8 * scale;
+            float tw = text.measureText(places[i].name);
+            if (!area.contains(x, y) || shown.contains(places[i].name)) {
+                continue;
+            }
+            float th = fm.descent - fm.ascent;
+            float[][] spots = {{x + r + 4 * dp, y - th / 2}, {x - r - 4 * dp - tw, y - th / 2},
+                {x - tw / 2, y - r - 3 * dp - th}, {x - tw / 2, y + r + 3 * dp}};
+            for (float[] spot : spots) {
+                android.graphics.RectF box = new android.graphics.RectF(spot[0], spot[1], spot[0] + tw, spot[1] + th);
+                boolean free = area.contains(box);
+                for (android.graphics.RectF u : used) {
+                    free = free && !android.graphics.RectF.intersects(u, box);
+                }
+                if (free) {
+                    used.add(box);
+                    shown.add(places[i].name);
+                    text.setColor(0xFF000000);
+                    float o = 1.2f * dp;
+                    float base = spot[1] - fm.ascent;
+                    c.drawText(places[i].name, spot[0] - o, base, text);
+                    c.drawText(places[i].name, spot[0] + o, base, text);
+                    c.drawText(places[i].name, spot[0], base - o, text);
+                    c.drawText(places[i].name, spot[0], base + o, text);
+                    text.setColor(0xFFFFFFFF);
+                    c.drawText(places[i].name, spot[0], base, text);
+                    break;
+                }
+            }
+        }
+        bold(false);
+    }
+
+    private long distance(WorldMap.Place p) {
+        long dx = p.x * 8L - mapX;
+        long dy = p.y * 8L - mapY;
+        return dx * dx + dy * dy;
+    }
+
+    /** An arrow at the party's position, pointing the way they last moved. */
+    private void drawParty(Canvas c, float x, float y) {
+        fill.setColor(0x55E5533D);
+        c.drawCircle(x, y, 13 * dp, fill);
+        c.save();
+        c.translate(x, y);
+        c.rotate(heading);
+        for (int pass = 0; pass < 2; pass++) {
+            float s = (pass == 0 ? 9.5f : 7) * dp;
+            android.graphics.Path arrow = new android.graphics.Path();
+            arrow.moveTo(s, 0);
+            arrow.lineTo(-s * 0.75f, s * 0.75f);
+            arrow.lineTo(-s * 0.35f, 0);
+            arrow.lineTo(-s * 0.75f, -s * 0.75f);
+            arrow.close();
+            fill.setColor(pass == 0 ? 0xFFFFFFFF : RED);
+            c.drawPath(arrow, fill);
+        }
+        c.restore();
     }
 
     private void drawGames(Canvas c, float w, float h, float pad) {
@@ -1121,6 +1366,14 @@ final class CompanionView extends View {
 
     private void handle(Btn b) {
         if (b.style == 3) {
+            return;
+        }
+        if (b.action == T_ZOOM) {
+            zoomed = !zoomed;
+            if (listener != null) {
+                listener.onAction(A_PAGE, page); // asks for a fresh close-up
+            }
+            invalidate();
             return;
         }
         if (b.action == T_PAGE) {

@@ -31,6 +31,14 @@ const uint32_t* wide_frame(DuoWide*);
 // 0 = plain black surroundings, 1 = town/dungeon, 2 = world map, 3 = battle.
 int wide_mode(DuoWide*);
 
+// The world map, for drawing it on the second screen. Positions are in map pixels (8192 x 8192).
+// Fills in x, y and a number that changes when the map does. False when the world map isn't on screen.
+bool wide_world_state(DuoWide*, int32_t out[4]);
+// One of 32 rows of the whole world at 1024x1024: writes 1024x32 pixels.
+bool wide_world_row(DuoWide*, int row, uint32_t* out);
+// A piece of the world in full detail, taking every step-th pixel from (x, y) on.
+bool wide_world_view(DuoWide*, int x, int y, int step, int width, int height, uint32_t* out);
+
 #ifdef DUO_WIDE_TEST
 void wide_test_full(DuoWide*, bool on); // draw the middle with our own code too, to compare with the core
 #endif

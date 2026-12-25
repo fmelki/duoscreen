@@ -283,6 +283,9 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         saveFile = g.save;
         profile = GameProfile.forCode(GameProfile.readCode(g.rom));
         GameState.PSY_NAMES.clear();
+        worldImage = null;
+        worldOutside = false;
+        loadVisited();
         games = library.list();
         getSharedPreferences("duoscreen", MODE_PRIVATE).edit().putString("lastGame", g.key).apply();
         if (first) {
@@ -296,6 +299,9 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         } else {
             refreshCompanion();
             refreshSlots();
+            if (companion != null) {
+                showWorldOn(companion);
+            }
         }
         emu = new EmuThread();
         emu.start();
@@ -538,6 +544,105 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         if (latest != null) {
             view.setState(latest);
         }
+        showWorldOn(view);
+    }
+
+    // World map, as last drawn (UI thread)
+    private Bitmap worldImage;
+    private boolean worldOutside;
+    private int worldX;
+    private int worldY;
+    private volatile boolean refreshCloseUp;
+    private java.util.Set<Integer> visited = new java.util.HashSet<>();
+
+    private void showWorldOn(CompanionView view) {
+        view.setPlaces(WorldMap.placesFor(profile), visited, settings.allNames);
+        view.setWorldImage(worldImage);
+        view.setWorld(worldOutside, worldX, worldY);
+        refreshCloseUp = true;
+    }
+
+    private void loadVisited() {
+        visited = new java.util.HashSet<>();
+        String saved = getSharedPreferences("duoscreen", MODE_PRIVATE).getString("visited." + game.key, "");
+        for (String s : saved.split(",")) {
+            if (!s.isEmpty()) {
+                visited.add(Integer.parseInt(s));
+            }
+        }
+    }
+
+    /** Ticks off places as the party reaches their entrances. */
+    private void noteVisit(int x, int y) {
+        WorldMap.Place[] places = WorldMap.placesFor(profile);
+        boolean added = false;
+        for (int i = 0; i < places.length; i++) {
+            if (Math.abs(places[i].x * 8 - x) < 32 && Math.abs(places[i].y * 8 - y) < 32) {
+                added |= visited.add(i);
+            }
+        }
+        if (added) {
+            StringBuilder b = new StringBuilder();
+            for (int i : visited) {
+                b.append(b.length() > 0 ? "," : "").append(i);
+            }
+            getSharedPreferences("duoscreen", MODE_PRIVATE).edit().putString("visited." + game.key, b.toString()).apply();
+        }
+    }
+
+    /** Passes what the emulation thread finds on to the panel. */
+    private WorldMap.Host worldHost(GameLibrary.Game of) {
+        return new WorldMap.Host() {
+            private void show(java.util.function.Consumer<CompanionView> change) {
+                runOnUiThread(() -> {
+                    if (of == game) {
+                        change.accept(companion);
+                    }
+                });
+            }
+
+            @Override
+            public void moved(boolean outside, int x, int y) {
+                show(view -> {
+                    worldOutside = outside;
+                    worldX = x;
+                    worldY = y;
+                    if (outside) {
+                        noteVisit(x, y);
+                    }
+                    if (view != null) {
+                        view.setWorld(outside, x, y);
+                    }
+                });
+            }
+
+            @Override
+            public void drawn(int[] world) {
+                Bitmap b = Bitmap.createBitmap(world, WorldMap.SIZE, WorldMap.SIZE, Bitmap.Config.ARGB_8888);
+                show(view -> {
+                    worldImage = b;
+                    if (view != null) {
+                        view.setWorldImage(b);
+                    }
+                });
+            }
+
+            @Override
+            public void closeUp(int x, int y, int[] pixels) {
+                Bitmap b = Bitmap.createBitmap(pixels, WorldMap.VIEW_W, WorldMap.VIEW_H, Bitmap.Config.ARGB_8888);
+                show(view -> {
+                    if (view != null) {
+                        view.setCloseUp(b, x, y);
+                    }
+                });
+            }
+
+            @Override
+            public boolean wantsCloseUp() {
+                CompanionView view = companion;
+                return view != null && view.wantsCloseUp();
+            }
+        };
     }
 
     private void refreshCompanion() {
@@ -988,7 +1093,14 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                 settings.setSpeed(arg);
                 speedChanged = true;
                 break;
+            case CompanionView.A_NAMES:
+                settings.setAllNames(!settings.allNames);
+                if (companion != null) {
+                    companion.setPlaces(WorldMap.placesFor(profile), visited, settings.allNames);
+                }
+                break;
             case CompanionView.A_PAGE:
+                refreshCloseUp = true;
                 selectedButton = CompanionView.NO_BUTTON;
                 if (arg == CompanionView.PAGE_CONTROLS) {
                     releaseAll(); // the controller picks buttons on this page, so stop any held input
@@ -1449,6 +1561,8 @@ public final class MainActivity extends Activity implements CompanionView.Listen
             }
         }
 
+        private final WorldMap worldMap = profile.supported() ? new WorldMap(worldHost(game)) : null;
+
         private void maybeReadState() {
             if (frames - lastRead < 6) {
                 return;
@@ -1460,6 +1574,13 @@ public final class MainActivity extends Activity implements CompanionView.Listen
             CompanionView view = companion;
             if (view != null) {
                 view.post(() -> view.setState(s));
+            }
+            if (worldMap != null && !linkMode) {
+                if (refreshCloseUp) {
+                    refreshCloseUp = false;
+                    worldMap.refresh();
+                }
+                worldMap.update();
             }
         }
 
