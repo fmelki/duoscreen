@@ -527,7 +527,7 @@ final class CompanionView extends View {
             Slot slot = slots[i];
             tmp.set(x, y, x + cw, y + ch);
             text.window(c, tmp, GameLook.NORMAL);
-            float p = 10 * dp;
+            float p = (ch < 74 * dp ? 7 : 10) * dp;
 
             text.setTextSize(13 * dp);
             text.setColor(TEXT);
@@ -538,7 +538,7 @@ final class CompanionView extends View {
             text.draw(c, slot.exists ? when(slot.time) : "Empty", x + cw - p, y + p + 11 * dp);
             text.setTextAlign(Paint.Align.LEFT);
 
-            float bh = 36 * dp;
+            float bh = Math.min(36 * dp, ch - 2 * p - 15 * dp); // below the line above
             float imgTop = y + p + 18 * dp;
             float imgBottom = y + ch - p - bh - 6 * dp;
             float ih = imgBottom - imgTop;
