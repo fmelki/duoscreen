@@ -1925,6 +1925,16 @@ static void placeSprite(struct ARMCore* cpu, int immediate) {
 		} else {
 			continue;
 		}
+		if (w->mode != 1 && w->mode != 2) {
+			// Battle scenes build big creatures out of pieces whose positions already went once around the
+			// console's 256 lines (or 512 columns): -245 stands for 11.
+			if (y <= -64) {
+				y += 256;
+			}
+			if (x <= -w->side - 64) {
+				x += 512;
+			}
+		}
 		bool hidden = x >= 240 + w->side || x <= -w->side - 64 || y >= 160 + w->tall || y <= -w->tall - 64;
 		cpu->cpsr.n = !hidden; // "greater than" is taken when hidden
 		cpu->cpsr.v = 0;
