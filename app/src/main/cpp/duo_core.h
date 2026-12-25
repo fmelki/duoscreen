@@ -51,6 +51,7 @@ void duo_set_cpu_boost(DuoCore*, int times);
 void duo_set_view(DuoCore*, int side, int tall);
 const uint32_t* duo_view_framebuffer(DuoCore*, int* width, int* height); // NULL while off
 void duo_skip_view(DuoCore*, bool skip); // don't draw the extra parts of frames that won't be shown
+bool duo_wide_plain(DuoCore*);           // no scenery around this screen: show it bigger
 int duo_wide_mode(DuoCore*);             // 0 = black surroundings this frame
 
 // The world map for the second screen; see duo_wide.h.

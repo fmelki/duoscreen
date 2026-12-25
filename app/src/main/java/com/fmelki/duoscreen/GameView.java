@@ -49,9 +49,10 @@ final class GameView extends SurfaceView implements SurfaceHolder.Callback {
 
     /**
      * Called from the drawing thread. rows is how many game lines fill the height of a wide screen: 160 for the
-     * biggest picture, more to show the game smaller.
+     * biggest picture, more to show the game smaller. plain: the game has no scenery to extend here (intro, title,
+     * file menus), so its own picture fills the height instead.
      */
-    void drawFrame(Bitmap frame, int rows) {
+    void drawFrame(Bitmap frame, int rows, boolean plain) {
         synchronized (lock) {
             if (!ready) {
                 return;
@@ -72,7 +73,11 @@ final class GameView extends SurfaceView implements SurfaceHolder.Callback {
                 int fw = frame.getWidth();
                 int fh = frame.getHeight();
                 float scale;
-                if (w >= h * 1.6f) {
+                if (w >= h * 1.6f && plain) {
+                    fh = Emulator.HEIGHT;
+                    fw = Math.min(fw, 2 * Math.round(fh * w / (float) h / 2));
+                    scale = Math.min(w / (float) fw, h / (float) fh);
+                } else if (w >= h * 1.6f) {
                     scale = Math.min(w / (float) fw, h / (float) Math.max(rows, fh));
                 } else {
                     // On a squarer screen, extras would only shrink the picture: show the original part.

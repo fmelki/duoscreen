@@ -36,6 +36,8 @@ final class Emulator {
     static native void nativeSkipView(boolean skip);
     /** Fills in the bigger picture, (240 + 2 side) x (160 + 2 tall); false while it's off. */
     static native boolean nativeGetViewFrame(int[] argb);
+    /** True on screens with no scenery to extend, like the intro: the game itself can be shown bigger. */
+    static native boolean nativeViewPlain();
     /** Runs the game's processor this many times faster (1 = the real console), which removes slowdown. */
     static native void nativeSetCpuBoost(int times);
     /** While the world map is on screen: x, y (in map pixels, 0-8191) and a number that changes with the map. */

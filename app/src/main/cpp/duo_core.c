@@ -159,6 +159,10 @@ bool duo_world_view(DuoCore* duo, int x, int y, int step, int width, int height,
 	return duo->wide && wide_world_view(duo->wide, x, y, step, width, height, out);
 }
 
+bool duo_wide_plain(DuoCore* duo) {
+	return wide_plain(duo->wide);
+}
+
 int duo_wide_mode(DuoCore* duo) {
 	return wide_mode(duo->wide);
 }

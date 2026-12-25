@@ -30,6 +30,8 @@ void wide_forget(DuoWide*);
 const uint32_t* wide_frame(DuoWide*);
 // 0 = plain black surroundings, 1 = town/dungeon, 2 = world map, 3 = battle.
 int wide_mode(DuoWide*);
+// True on screens with no scenery to extend (intro, title, file menus): room to show the game itself bigger.
+bool wide_plain(DuoWide*);
 
 // The world map, for drawing it on the second screen. Positions are in map pixels (8192 x 8192).
 // Fills in x, y and a number that changes when the map does. False when the world map isn't on screen.

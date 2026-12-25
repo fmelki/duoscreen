@@ -139,6 +139,11 @@ JNIEXPORT jboolean JNICALL FN(nativeGetViewFrame)(JNIEnv* env, jclass cls, jintA
 	return JNI_TRUE;
 }
 
+JNIEXPORT jboolean JNICALL FN(nativeViewPlain)(JNIEnv* env, jclass cls) {
+	(void) env; (void) cls;
+	return g_duo && duo_wide_plain(g_duo) ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT void JNICALL FN(nativeSetView)(JNIEnv* env, jclass cls, jint side, jint tall) {
 	(void) env; (void) cls;
 	if (g_duo) {

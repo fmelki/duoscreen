@@ -20,6 +20,10 @@
 #define ROOM_MAP 0x10000     // 128x128 u32 cells; low 12 bits pick a 16x16 block
 #define ROOM_BLOCKS 0x20000  // 4 tilemap entries per block
 #define LINES 160
+#define BLOCK_BYTES 0xA000   // how much of that table the world map uses
+#define PLAIN_LONG 30        // after this many frames without surroundings, show the game bigger
+#define SOFT_W 30            // the blurred copy of the screen used where there's no scenery
+#define SOFT_H 20
 #define MAX_SITES 24
 #define SPRITE_MARK 0xD5     // breakpoint number placed where the game checks a sprite's y
 #define REGS 44              // display registers 0x00-0x56
@@ -104,6 +108,16 @@ struct DuoWide {
 	const uint16_t* regs;
 	uint16_t lineRegs[LINES][REGS];
 	int32_t lineAff[LINES][4][4];
+	// Opening a menu on the world map makes the game store the screen over its map data and leave the map mode.
+	// Meanwhile the last sound picture's surroundings stay up.
+	uint8_t blocks[BLOCK_BYTES]; // the map's block table, to notice when it's borrowed
+	bool haveBlocks;
+	uint32_t strangeFrom, strangeLast; // frame numbers
+	bool haveKept;
+	bool menu;        // the game shows a menu over the kept scenery
+	int blackFor;
+	int plainFor;     // frames in a row with nothing known around the screen
+	uint32_t kept[MAX_COLUMNS * MAX_ROWS];
 	uint32_t out[MAX_COLUMNS * MAX_ROWS];
 };
 
@@ -1298,6 +1312,168 @@ static void finishFrame(DuoWide* w) {
 	}
 }
 
+/** False while the game has other things in the place of its world map data. */
+static bool worldSound(DuoWide* w) {
+	const uint8_t* now = (const uint8_t*) w->gba->memory.wram + ROOM_MAP;
+	uint32_t frame = (uint32_t) w->gba->video.frameCounter;
+	if (w->haveBlocks && memcmp(w->blocks, now, BLOCK_BYTES)) {
+		if (!w->strangeFrom || frame - w->strangeLast > 20) {
+			w->strangeFrom = frame;
+		}
+		w->strangeLast = frame;
+		if (frame - w->strangeFrom < 40) {
+			return false;
+		}
+		w->haveBlocks = false; // it stays like this, so it's simply another map
+	}
+	w->strangeFrom = 0;
+	if (!w->haveBlocks) {
+		memcpy(w->blocks, now, BLOCK_BYTES);
+		w->haveBlocks = true;
+	}
+	return !w->world.unpack || w->world.ready;
+}
+
+/** Copies the kept scenery around the screen, with the fade the game is applying now. */
+static void showKept(DuoWide* w) {
+	int width = 240 + 2 * w->side;
+	uint16_t blend = w->lineRegs[LINES - 1][0x50 >> 1];
+	int amount = w->lineRegs[LINES - 1][0x54 >> 1] & 31;
+	int effect = w->mode == 2 && (blend & 0x0C) ? (blend >> 6) & 3 : 0;
+	if (amount > 16) {
+		amount = 16;
+	}
+	for (int y = -w->tall; y < LINES + w->tall; y++) {
+		uint32_t* to = &w->out[(y + w->tall) * width];
+		const uint32_t* from = &w->kept[(y + w->tall) * width];
+		for (int x = 0; x < width; x++) {
+			if (y >= 0 && y < LINES && x == w->side) {
+				x += 240;
+			}
+			if (x >= width) {
+				break;
+			}
+			to[x] = effect < 2 || !amount ? from[x]
+					: (effect == 2 ? brighten(from[x], amount) : darken(from[x], amount)) | 0xFF000000;
+		}
+	}
+}
+
+/** Fills the surroundings with a soft, dim glow of the screen's edges (a plain colour simply carries on). */
+static void showSoft(DuoWide* w, bool uniform) {
+	int width = 240 + 2 * w->side;
+	const uint32_t* middle = &w->out[w->tall * width + w->side];
+	static uint16_t soft[SOFT_H][SOFT_W][3];
+	for (int cy = 0; cy < SOFT_H; cy++) {
+		for (int cx = 0; cx < SOFT_W; cx++) {
+			uint32_t sum[3] = {0};
+			for (int i = 0; i < 64; i++) {
+				uint32_t c = middle[(cy * 8 + (i >> 3)) * width + cx * 8 + (i & 7)];
+				sum[0] += c & 0xFF;
+				sum[1] += (c >> 8) & 0xFF;
+				sum[2] += (c >> 16) & 0xFF;
+			}
+			for (int k = 0; k < 3; k++) {
+				soft[cy][cx][k] = (uint16_t) (sum[k] / 64);
+			}
+		}
+	}
+	for (int y = -w->tall; y < LINES + w->tall; y++) {
+		int my = y < 0 ? 0 : (y >= LINES ? LINES - 1 : y);
+		int outY = y < 0 ? -y : (y >= LINES ? y - LINES + 1 : 0);
+		int fy = my * 2 - 7; // in sixteenths of a cell, from the first cell's middle
+		fy = fy < 0 ? 0 : (fy > (SOFT_H - 1) * 16 ? (SOFT_H - 1) * 16 : fy);
+		int cy = fy >> 4;
+		int ny = cy < SOFT_H - 1 ? cy + 1 : cy;
+		fy &= 15;
+		for (int x = -w->side; x < 240 + w->side; x++) {
+			if (!outY && x == 0) {
+				x = 240;
+			}
+			if (x >= 240 + w->side) {
+				break;
+			}
+			int mx = x < 0 ? 0 : (x >= 240 ? 239 : x);
+			int outX = x < 0 ? -x : (x >= 240 ? x - 239 : 0);
+			int fx = mx * 2 - 7;
+			fx = fx < 0 ? 0 : (fx > (SOFT_W - 1) * 16 ? (SOFT_W - 1) * 16 : fx);
+			int cx = fx >> 4;
+			int nx = cx < SOFT_W - 1 ? cx + 1 : cx;
+			fx &= 15;
+			int away = outX > outY ? outX : outY;
+			int light = uniform ? 256 : 160 - away;
+			uint32_t c = 0xFF000000;
+			for (int k = 0; k < 3; k++) {
+				uint32_t up = (uint32_t) (soft[cy][cx][k] * (16 - fx) + soft[cy][nx][k] * fx);
+				uint32_t down = (uint32_t) (soft[ny][cx][k] * (16 - fx) + soft[ny][nx][k] * fx);
+				c |= (((up * (uint32_t) (16 - fy) + down * (uint32_t) fy) * (uint32_t) light) >> 16) << (k * 8);
+			}
+			w->out[(y + w->tall) * width + x + w->side] = c;
+		}
+	}
+}
+
+/** The last step of a frame: keeps good scenery, and fills in where there's none. */
+static void settleFrame(DuoWide* w) {
+	int width = 240 + 2 * w->side;
+	const uint32_t* middle = &w->out[w->tall * width + w->side];
+	bool uniform = true;
+	for (int y = 0; y < LINES && uniform; y++) {
+		for (int x = 0; x < 240; x++) {
+			if ((middle[y * width + x] ^ middle[0]) & 0xFFFFFF) {
+				uniform = false;
+				break;
+			}
+		}
+	}
+	bool black = uniform && !(middle[0] & 0xFFFFFF);
+	if (w->mode == 1 || w->mode == 3) {
+		w->haveKept = false;
+		w->menu = false;
+		w->plainFor = black ? w->plainFor : 0;
+		return;
+	}
+	if (w->mode == 2) {
+		w->menu = false;
+		w->plainFor = black ? w->plainFor : 0;
+		if (worldSound(w)) {
+			memcpy(w->kept, w->out, (size_t) (width * (LINES + 2 * w->tall)) * sizeof(uint32_t));
+			w->haveKept = true;
+			w->blackFor = 0;
+		} else if (w->haveKept) {
+			showKept(w);
+		} else {
+			showSoft(w, false);
+		}
+		return;
+	}
+	w->blackFor = black ? w->blackFor + 1 : 0;
+	if (w->blackFor > 4) {
+		w->haveKept = false;
+		w->menu = false;
+	}
+	if (w->haveKept && !w->menu) {
+		// Still the same view, apart from the boxes on top?
+		const uint32_t* before = &w->kept[w->tall * width + w->side];
+		int same = 0;
+		for (int y = 1; y < LINES; y += 4) {
+			for (int x = 1; x < 240; x += 4) {
+				same += !((middle[y * width + x] ^ before[y * width + x]) & 0xFFFFFF);
+			}
+		}
+		w->menu = same > 40 * 60 / 2;
+	}
+	if (w->menu && !black) {
+		w->plainFor = 0;
+		showKept(w);
+		return;
+	}
+	if (w->plainFor < PLAIN_LONG) {
+		w->plainFor++;
+	}
+	showSoft(w, uniform);
+}
+
 static void drawLine(struct GBAVideoRenderer* renderer, int y) {
 	DuoWide* w = s_wide;
 	if (!w || w->renderer != renderer) {
@@ -1359,6 +1535,9 @@ static void drawLine(struct GBAVideoRenderer* renderer, int y) {
 		if (w->tall) {
 			finishFrame(w);
 		}
+		if (!w->full) {
+			settleFrame(w);
+		}
 		w->regs = w->gba->memory.io;
 	}
 }
@@ -1384,7 +1563,7 @@ bool wide_world_state(DuoWide* w, int32_t out[4]) {
 	out[1] = (int32_t) (y >> 17);
 	const int32_t at[4] = {out[0] << 8, out[1] << 8, 0, 0};
 	readWorld(w, at);
-	if (!m->ready) {
+	if (!m->ready || !worldSound(w)) {
 		return false;
 	}
 	uint32_t hash = 2166136261u ^ m->table;
@@ -1678,10 +1857,19 @@ void wide_forget(DuoWide* w) {
 	w->rescanIn = 0;
 	w->mode = 0;
 	w->shownMode = 0;
+	w->haveBlocks = false;
+	w->strangeFrom = 0;
+	w->haveKept = false;
+	w->menu = false;
+	w->plainFor = PLAIN_LONG;
 }
 
 const uint32_t* wide_frame(DuoWide* w) {
 	return w->out;
+}
+
+bool wide_plain(DuoWide* w) {
+	return w && w->plainFor >= PLAIN_LONG;
 }
 
 int wide_mode(DuoWide* w) {

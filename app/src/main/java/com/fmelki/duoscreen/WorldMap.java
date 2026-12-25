@@ -142,25 +142,40 @@ final class WorldMap {
         }
     }
 
-    /** Beyond the edge of the world is empty space and near-white filler. Shows both as plain dark. */
+    /** Beyond the edge of the world is empty space and speckled near-white filler. Shows both as plain dark. */
     private void tidyEdges() {
-        for (int by = 0; by < SIZE; by += 2) {
-            for (int bx = 0; bx < SIZE; bx += 2) {
-                int at = by * SIZE + bx;
-                int[] cell = {at, at + 1, at + SIZE, at + SIZE + 1};
+        int n = SIZE / 2; // works on 2x2 squares
+        int[] sums = new int[(n + 1) * (n + 1)]; // how many squares above and to the left are empty or filler
+        boolean[] sea = new boolean[n * n];
+        for (int by = 0; by < n; by++) {
+            for (int bx = 0; bx < n; bx++) {
+                int at = (by * SIZE + bx) * 2;
                 int r = 0;
                 int g = 0;
                 int b = 0;
-                for (int i : cell) {
-                    r += (world[i] >> 16) & 0xFF;
-                    g += (world[i] >> 8) & 0xFF;
-                    b += world[i] & 0xFF;
+                for (int i = 0; i < 4; i++) {
+                    int c = world[at + (i >> 1) * SIZE + (i & 1)];
+                    r += (c >> 16) & 0xFF;
+                    g += (c >> 8) & 0xFF;
+                    b += c & 0xFF;
                 }
-                boolean empty = r + g + b == 0;
-                if (empty || Math.min(r, Math.min(g, b)) > 4 * 200) {
-                    for (int i : cell) {
-                        world[i] = OUTSIDE_COLOR;
-                    }
+                sea[by * n + bx] = b > r + 4 * 60;
+                boolean blank = r + g + b == 0 || Math.min(r, Math.min(g, b)) > 4 * 200;
+                sums[(by + 1) * (n + 1) + bx + 1] = (blank ? 1 : 0) + sums[by * (n + 1) + bx + 1]
+                        + sums[(by + 1) * (n + 1) + bx] - sums[by * (n + 1) + bx];
+            }
+        }
+        for (int by = 0; by < n; by++) {
+            int y0 = Math.max(by - 4, 0);
+            int y1 = Math.min(by + 5, n);
+            for (int bx = 0; bx < n; bx++) {
+                int x0 = Math.max(bx - 4, 0);
+                int x1 = Math.min(bx + 5, n);
+                int blank = sums[y1 * (n + 1) + x1] - sums[y0 * (n + 1) + x1] - sums[y1 * (n + 1) + x0]
+                        + sums[y0 * (n + 1) + x0];
+                if (!sea[by * n + bx] && blank * 100 > (y1 - y0) * (x1 - x0) * 40) {
+                    int at = (by * SIZE + bx) * 2;
+                    world[at] = world[at + 1] = world[at + SIZE] = world[at + SIZE + 1] = OUTSIDE_COLOR;
                 }
             }
         }

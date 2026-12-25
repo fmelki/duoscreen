@@ -82,6 +82,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
     private final int[] sharedPixels = new int[Emulator.MAX_WIDTH * Emulator.MAX_HEIGHT];
     private int sharedWidth = Emulator.WIDTH;
     private int sharedHeight = Emulator.HEIGHT;
+    private boolean sharedPlain; // nothing to extend on this screen: show the game itself bigger
     private final int[] sharedPeerPixels = new int[Emulator.WIDTH * Emulator.HEIGHT];
     private boolean frameReady;
     private boolean peerReady;
@@ -1205,6 +1206,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                 boolean gotPeer;
                 int width;
                 int height;
+                boolean plain;
                 synchronized (frameLock) {
                     while (!frameReady && !peerReady && running) {
                         try {
@@ -1219,6 +1221,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                     gotMain = frameReady;
                     width = sharedWidth;
                     height = sharedHeight;
+                    plain = sharedPlain;
                     gotPeer = peerReady;
                     if (gotMain) {
                         System.arraycopy(sharedPixels, 0, pixels, 0, pixels.length);
@@ -1236,14 +1239,14 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                     frame.setPixels(pixels, 0, width, 0, 0, width, height);
                     GameView view = gameView;
                     if (view != null) {
-                        view.drawFrame(frame, Emulator.HEIGHT + 2 * Settings.VIEWS[settings.size][1]);
+                        view.drawFrame(frame, Emulator.HEIGHT + 2 * Settings.VIEWS[settings.size][1], plain);
                     }
                 }
                 if (gotPeer) {
                     peerFrame.setPixels(peerPixels, 0, Emulator.WIDTH, 0, 0, Emulator.WIDTH, Emulator.HEIGHT);
                     GameView view = peerView;
                     if (view != null) {
-                        view.drawFrame(peerFrame, Emulator.HEIGHT);
+                        view.drawFrame(peerFrame, Emulator.HEIGHT, false);
                     }
                 }
             }
@@ -1552,6 +1555,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                 System.arraycopy(pixels, 0, sharedPixels, 0, pixels.length);
                 sharedWidth = Emulator.WIDTH + (wide ? 2 * side : 0);
                 sharedHeight = Emulator.HEIGHT + (wide ? 2 * tall : 0);
+                sharedPlain = wide && Emulator.nativeViewPlain();
                 frameReady = true;
                 if (peer) {
                     System.arraycopy(peerPixels, 0, sharedPeerPixels, 0, peerPixels.length);
