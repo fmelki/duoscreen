@@ -11,6 +11,7 @@ import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioTrack;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Process;
 import android.view.Display;
@@ -1269,7 +1270,8 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         private AudioTrack track;
         private int outputRate;
         private int written;        // audio frames handed to the track
-        private int targetQueue;    // audio frames we aim to keep queued
+        private SoundQueue sound;
+        private final short[] silence = new short[8192];
         private double fpsScale = 1.0;
         private long seenTick;
         private long halfTick;
@@ -1389,6 +1391,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                         timerNext = System.nanoTime();
                     }
                     if (track != null && track.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
+                        sound.restart();
                         track.play();
                     }
                     // One game frame per screen refresh keeps motion even; sound is nudged to match.
@@ -1528,20 +1531,27 @@ public final class MainActivity extends Activity implements CompanionView.Listen
             if (withSound && track != null && n > 0) {
                 int head = track.getPlaybackHeadPosition();
                 int queued = written - head;
-                if (queued < 0) {
-                    queued = 0;
+                if (queued < 0 || queued > track.getBufferCapacityInFrames()) {
+                    queued = 0; // the counters started over
                     written = head;
                 }
-                if (queued < targetQueue * 4) {
-                    int w = track.write(audio, 0, n * 2, AudioTrack.WRITE_NON_BLOCKING);
-                    if (w > 0) {
-                        written += w / 2;
-                    }
+                if (sound.update(queued, track.getUnderrunCount())) {
+                    track.setBufferSizeInFrames(sound.room());
                 }
-                // Slightly more sound per frame when the queue runs low, slightly less when it's high.
-                double err = Math.max(-1.0, Math.min(1.0, (targetQueue - queued) / (double) targetQueue));
-                double ratio = 1.0 + err * 0.005;
-                Emulator.nativeSetRateAdjust(fpsScale / ratio);
+                if (sound.silence > 0) {
+                    queueSound(silence, sound.silence);
+                }
+                if (!sound.skip) {
+                    queueSound(audio, n);
+                }
+                Emulator.nativeSetRateAdjust(fpsScale / sound.ratio);
+            }
+        }
+
+        private void queueSound(short[] samples, int count) {
+            int w = track.write(samples, 0, Math.min(count * 2, samples.length), AudioTrack.WRITE_NON_BLOCKING);
+            if (w > 0) {
+                written += w / 2;
             }
         }
 
@@ -1707,8 +1717,8 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         private AudioTrack createTrack(int rate) {
             try {
                 int min = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
-                targetQueue = Math.max(min / 4, rate / 20); // ~50 ms of sound
-                return new AudioTrack.Builder()
+                sound = new SoundQueue(rate);
+                AudioTrack made = new AudioTrack.Builder()
                         .setAudioAttributes(new AudioAttributes.Builder()
                                 .setUsage(AudioAttributes.USAGE_GAME)
                                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
@@ -1718,9 +1728,16 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                                 .setSampleRate(rate)
                                 .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                                 .build())
-                        .setBufferSizeInBytes(Math.max(min * 4, rate / 4 * 4))
+                        .setBufferSizeInBytes(Math.max(min, rate / 8 * 4))
+                        .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                         .setTransferMode(AudioTrack.MODE_STREAM)
                         .build();
+                made.setBufferSizeInFrames(sound.room());
+                if (Build.VERSION.SDK_INT >= 31) {
+                    // Start as soon as there's enough, rather than once the buffer is full.
+                    made.setStartThresholdInFrames(sound.target());
+                }
+                return made;
             } catch (RuntimeException e) {
                 return null;
             }
