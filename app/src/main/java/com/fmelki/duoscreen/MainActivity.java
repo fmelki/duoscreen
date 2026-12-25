@@ -541,6 +541,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
             panelPages = null;
         }
         view.setListener(this);
+        view.setLook(gameFont, gameColors);
         refreshCompanion();
         refreshSlots();
         if (latest != null) {
@@ -548,6 +549,10 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         }
         showWorldOn(view);
     }
+
+    // The game's own lettering and window colours, for the panel
+    private volatile byte[] gameFont;
+    private volatile int[] gameColors;
 
     // World map, as last drawn (UI thread)
     private Bitmap worldImage;
@@ -1439,6 +1444,15 @@ public final class MainActivity extends Activity implements CompanionView.Listen
             if (!Emulator.nativeTextOpen(romFile.getAbsolutePath())) {
                 return;
             }
+            byte[] letters = Emulator.nativeTextFont();
+            if (letters != null) {
+                gameFont = letters;
+                runOnUiThread(() -> {
+                    if (companion != null) {
+                        companion.setLook(letters, gameColors);
+                    }
+                });
+            }
             p.findNames(Emulator::nativeTextGet);
             if (p.nameBase < 0) {
                 return;
@@ -1577,6 +1591,8 @@ public final class MainActivity extends Activity implements CompanionView.Listen
 
         private final WorldMap worldMap = profile.supported() ? new WorldMap(worldHost(game)) : null;
 
+        private final byte[] palettes = new byte[64];
+
         private void maybeReadState() {
             if (worldMap != null && !linkMode) {
                 worldMap.drawStrip();
@@ -1589,8 +1605,20 @@ public final class MainActivity extends Activity implements CompanionView.Listen
             GameState s = GameState.parse(raw, tracker);
             latest = s;
             CompanionView view = companion;
+            int[] colors = null;
+            if (gameFont != null) {
+                Emulator.nativeReadMem(0x050001C0, palettes, palettes.length); // the menus' window colours
+                colors = GameLook.readColors(palettes);
+                if (colors != null) {
+                    gameColors = colors;
+                }
+            }
+            int[] look = colors;
             if (view != null) {
-                view.post(() -> view.setState(s));
+                view.post(() -> {
+                    view.setLookColors(look);
+                    view.setState(s);
+                });
             }
             if (worldMap != null && !linkMode) {
                 if (refreshCloseUp) {

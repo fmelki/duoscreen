@@ -47,7 +47,7 @@ final class Settings {
     static final String[] FUNCTION_NAMES = {
         "Nothing", "A", "B", "L", "R", "Start", "Select", "Up", "Down", "Left", "Right",
         "Turbo A", "Turbo B", "Turbo L", "Turbo R", "Turbo Start", "Turbo Select",
-        "Fast fwd (hold)", "Fast fwd (on/off)", "Quick save", "Quick load",
+        "Fast (hold)", "Fast on/off", "Quick save", "Quick load",
         "Psynergy menu", "Djinn menu", "Items menu", "Status menu",
         "Panel on/off", "Swap screens",
     };

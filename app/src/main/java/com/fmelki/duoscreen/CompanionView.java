@@ -5,7 +5,6 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.RectF;
-import android.graphics.Typeface;
 import android.text.format.DateFormat;
 import android.view.MotionEvent;
 import android.view.View;
@@ -74,22 +73,13 @@ final class CompanionView extends View {
         Bitmap thumb;
     }
 
-    private static final int BG = 0xFF101317;
-    private static final int CARD = 0xFF1C2129;
-    private static final int CARD_DIM = 0xFF161A20;
-    private static final int TEXT = 0xFFF1F3F6;
-    private static final int TEXT_2 = 0xFF9AA3AF;
-    private static final int TEXT_3 = 0xFF6B7380;
-    private static final int TRACK = 0xFF2A3039;
-    private static final int GREEN = 0xFF3DBE7A;
-    private static final int AMBER = 0xFFE3A23B;
-    private static final int RED = 0xFFE5533D;
-    private static final int BLUE = 0xFF3D8BFD;
-    private static final int BUTTON = 0xFF232A34;
-    private static final int BUTTON_ON = 0xFF2F5D9E;
-    private static final int BUTTON_WARN = 0xFF8A4B12;
-    private static final int BUTTON_PRESSED = 0xFF3A4554;
-    private static final int[] ELEMENT_COLORS = {0xFFC9A227, 0xFF3D8BFD, 0xFFE5533D, 0xFFA970FF};
+    private static final int TEXT = 0xFFFFFFFF;
+    private static final int TEXT_2 = 0xFFCDE9F2;
+    private static final int TEXT_3 = 0xFF9CC8D6;
+    private static final int GREEN = 0xFF7BFF6B;
+    private static final int YELLOW = 0xFFFFDE4A;
+    private static final int RED = 0xFFFF7B63;
+    private static final int[] ELEMENT_COLORS = {0xFFFFCE42, 0xFF8CDEFF, 0xFFFF8C6B, 0xFFE7A5FF};
 
     private static final class Btn {
         final int action;
@@ -99,6 +89,7 @@ final class CompanionView extends View {
         final int style; // 0 normal, 1 on, 2 warning, 3 disabled
         boolean inList;  // part of the scrolling button list
         boolean dimSub;
+        float size = 14;  // of the label, in dp
 
         final RectF rect = new RectF();
 
@@ -112,8 +103,7 @@ final class CompanionView extends View {
     }
 
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final GameLook text; // the game's lettering and windows
     private final Paint pixels = new Paint();
     private final Paint smooth = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final RectF tmp = new RectF();
@@ -187,7 +177,7 @@ final class CompanionView extends View {
     CompanionView(Context context) {
         super(context);
         dp = context.getResources().getDisplayMetrics().density;
-        stroke.setStyle(Paint.Style.STROKE);
+        text = new GameLook(dp);
         pixels.setFilterBitmap(false);
         for (int i = 0; i < SLOTS; i++) {
             slots[i] = new Slot();
@@ -261,6 +251,19 @@ final class CompanionView extends View {
         closeY = y;
         closeStep = step;
         invalidate();
+    }
+
+    /** The game's lettering (null = none found) and window colours (null = keep the current ones). */
+    void setLook(byte[] letters, int[] colors) {
+        text.setFont(letters);
+        setLookColors(colors);
+        invalidate();
+    }
+
+    void setLookColors(int[] colors) {
+        if (colors != null && text.setColors(colors)) {
+            invalidate();
+        }
     }
 
     void setPlaces(WorldMap.Place[] list, java.util.Set<Integer> been, boolean showAll) {
@@ -390,7 +393,7 @@ final class CompanionView extends View {
 
     @Override
     protected void onDraw(Canvas c) {
-        c.drawColor(BG);
+        c.drawColor(text.background());
         buttons.clear();
         float w = getWidth();
         float h = getHeight();
@@ -425,11 +428,8 @@ final class CompanionView extends View {
     }
 
     private String fastLabel() {
-        String label = "Fast forward " + Settings.SPEED_LABELS[speedIndex];
-        if (fastOn && speedPercent > 0) {
-            label += " · " + speedPercent + "%";
-        }
-        return label;
+        String speed = Settings.SPEED_LABELS[speedIndex];
+        return fastOn && speedPercent > 0 ? "Fast " + speed + " " + speedPercent + "%" : "Fast forward " + speed;
     }
 
     private void drawMain(Canvas c, float w, float h, float pad) {
@@ -438,7 +438,7 @@ final class CompanionView extends View {
         List<List<Btn>> rows = new ArrayList<>();
         Btn fast = new Btn(A_FAST, 0, fastLabel(), null, fastOn ? 1 : 0);
         Btn settings = new Btn(T_PAGE, PAGE_STATES, "Settings", null, 0);
-        Btn enemies = new Btn(A_ENEMY_INFO, 0, enemyInfo ? "Enemies: on" : "Enemies: off", null, enemyInfo ? 1 : 0);
+        Btn enemies = new Btn(A_ENEMY_INFO, 0, enemyInfo ? "Enemies on" : "Enemies off", null, enemyInfo ? 1 : 0);
         if (battle) {
             rows.add(quickRow());
             rows.add(row(enemies, settings));
@@ -448,6 +448,7 @@ final class CompanionView extends View {
             List<Btn> middle = row(new Btn(A_L, 0, "L shortcut", null, 0), new Btn(A_R, 0, "R shortcut", null, 0));
             if (worldImage != null || outside) {
                 middle.add(new Btn(T_PAGE, PAGE_MAP, "Map", null, 0));
+                fast = new Btn(A_FAST, 0, "Fast " + Settings.SPEED_LABELS[speedIndex], null, fastOn ? 1 : 0);
             }
             middle.add(fast);
             rows.add(middle);
@@ -507,19 +508,16 @@ final class CompanionView extends View {
             float y = top + (i / cols) * (ch + gap);
             Slot slot = slots[i];
             tmp.set(x, y, x + cw, y + ch);
-            fill.setColor(CARD);
-            c.drawRoundRect(tmp, 12 * dp, 12 * dp, fill);
-            float p = 8 * dp;
+            text.window(c, tmp, GameLook.NORMAL);
+            float p = 10 * dp;
 
-            bold(true);
             text.setTextSize(13 * dp);
             text.setColor(TEXT);
-            c.drawText(i == 0 ? "Quick save" : "Slot " + i, x + p, y + p + 11 * dp, text);
-            bold(false);
+            text.draw(c, i == 0 ? "Quick save" : "Slot " + i, x + p, y + p + 11 * dp);
             text.setTextSize(11 * dp);
             text.setColor(TEXT_2);
             text.setTextAlign(Paint.Align.RIGHT);
-            c.drawText(slot.exists ? when(slot.time) : "Empty", x + cw - p, y + p + 11 * dp, text);
+            text.draw(c, slot.exists ? when(slot.time) : "Empty", x + cw - p, y + p + 11 * dp);
             text.setTextAlign(Paint.Align.LEFT);
 
             float bh = 36 * dp;
@@ -534,8 +532,7 @@ final class CompanionView extends View {
                 if (slot.thumb != null) {
                     c.drawBitmap(slot.thumb, null, tmp, pixels);
                 } else {
-                    fill.setColor(CARD_DIM);
-                    c.drawRoundRect(tmp, 6 * dp, 6 * dp, fill);
+                    text.inset(c, tmp);
                 }
             }
 
@@ -595,8 +592,7 @@ final class CompanionView extends View {
             float thumbH = Math.max(24 * dp, trackH * trackH / content);
             float thumbY = listTop + (trackH - thumbH) * (scrollY / maxScroll);
             tmp.set(w - 4 * dp, thumbY, w - 1 * dp, thumbY + thumbH);
-            fill.setColor(TEXT_3);
-            c.drawRoundRect(tmp, 2 * dp, 2 * dp, fill);
+            text.rect(c, tmp.left, tmp.top, tmp.right, tmp.bottom, text.highlight());
         }
     }
 
@@ -609,15 +605,13 @@ final class CompanionView extends View {
                 name = ctlNames[i];
             }
         }
-        bold(true);
         text.setTextSize(15 * dp);
         text.setColor(TEXT);
-        c.drawText("What should " + name + " do?", pad, top + 16 * dp, text);
-        bold(false);
+        text.draw(c, "What should " + name + " do?", pad, top + 16 * dp);
         text.setTextSize(12 * dp);
         text.setColor(TEXT_2);
-        c.drawText("Now: " + Settings.FUNCTION_NAMES[current] + ". Press another button to switch to it.",
-                pad, top + 34 * dp, text);
+        text.draw(c, "Now: " + Settings.FUNCTION_NAMES[current] + ". Press another button to switch to it.",
+                pad, top + 34 * dp);
         top += 46 * dp;
 
         float bh = 40 * dp;
@@ -629,10 +623,15 @@ final class CompanionView extends View {
         int rows = (Settings.FUNCTION_COUNT + cols - 1) / cols;
         float rh = Math.min(46 * dp, (bottomRow - gap - top - (rows - 1) * gap) / rows);
         float cw = (w - 2 * pad - (cols - 1) * gap) / cols;
+        float size = 16;
+        for (int f = 0; f < Settings.FUNCTION_COUNT; f++) {
+            size = Math.min(size, fitText(Settings.FUNCTION_NAMES[f], size, cw - 12 * text.unit()));
+        }
         for (int f = 0; f < Settings.FUNCTION_COUNT; f++) {
             float x = pad + (f % cols) * (cw + gap);
             float y = top + (f / cols) * (rh + gap);
             Btn b = new Btn(A_ASSIGN, f, Settings.FUNCTION_NAMES[f], null, f == current ? 1 : 0);
+            b.size = size;
             b.rect.set(x, y, x + cw, y + rh);
             buttons.add(b);
         }
@@ -640,11 +639,9 @@ final class CompanionView extends View {
 
     private void drawSpeed(Canvas c, float w, float h, float pad) {
         float top = drawTabs(w, pad);
-        bold(true);
         text.setTextSize(15 * dp);
         text.setColor(TEXT);
-        c.drawText("Fast-forward speed", pad, top + 18 * dp, text);
-        bold(false);
+        text.draw(c, "Fast-forward speed", pad, top + 18 * dp);
         top += 30 * dp;
 
         int n = Settings.SPEEDS.length;
@@ -656,6 +653,7 @@ final class CompanionView extends View {
             float x = pad + (i % cols) * (cw + gap);
             float y = top + (i / cols) * (bh + gap);
             Btn b = new Btn(A_SPEED, i, Settings.SPEED_LABELS[i], null, i == speedIndex ? 1 : 0);
+            b.size = 16;
             b.rect.set(x, y, x + cw, y + bh);
             buttons.add(b);
         }
@@ -672,13 +670,11 @@ final class CompanionView extends View {
         }
         help.append("The Fast forward button on the game screen leaves it on until you tap it again. "
                 + "You can change these buttons on the Controls tab.");
-        top = wrapText(c, help.toString(), pad, w - pad, top, 18 * dp) + 18 * dp;
+        top = wrapText(c, help.toString(), pad, w - pad, top, 18 * dp) + 32 * dp;
 
-        bold(true);
         text.setTextSize(15 * dp);
         text.setColor(TEXT);
-        c.drawText("Running at " + (speedPercent > 0 ? speedPercent + "%" : "…"), pad, top, text);
-        bold(false);
+        text.draw(c, "Running at " + (speedPercent > 0 ? speedPercent + "%" : "…"), pad, top);
         text.setTextSize(12 * dp);
         text.setColor(TEXT_3);
         wrapText(c, "100% is full speed. If this reads lower while fast forward is off, tell Claude the number.",
@@ -713,7 +709,11 @@ final class CompanionView extends View {
 
         // Measure first, so scrolling can be clamped.
         float content = 0;
+        float size = 16; // one for all of them
         for (GameState.Fighter f : s.party) {
+            for (int id : f.fieldPsynergy) {
+                size = Math.min(size, fitText(GameState.psynergyName(id), size, cw - 12 * text.unit()));
+            }
             if (f.fieldPsynergy.length == 0) {
                 continue;
             }
@@ -734,15 +734,13 @@ final class CompanionView extends View {
             if (f.fieldPsynergy.length == 0) {
                 continue;
             }
-            bold(true);
             text.setTextSize(14 * dp);
             text.setColor(TEXT);
-            c.drawText(f.name, pad, y + 17 * dp, text);
-            bold(false);
+            text.draw(c, f.name, pad, y + 17 * dp);
             text.setTextSize(12 * dp);
             text.setColor(TEXT_2);
             text.setTextAlign(Paint.Align.RIGHT);
-            c.drawText("PP " + f.pp + "/" + f.maxPp, w - pad, y + 17 * dp, text);
+            text.draw(c, "PP " + f.pp + "/" + f.maxPp, w - pad, y + 17 * dp);
             text.setTextAlign(Paint.Align.LEFT);
             y += headH;
             for (int i = 0; i < f.fieldPsynergy.length; i++) {
@@ -750,6 +748,7 @@ final class CompanionView extends View {
                 float x = pad + (i % cols) * (cw + gap);
                 float yy = y + (i / cols) * (rh + gap);
                 Btn b = new Btn(A_CAST, (f.id << 16) | id, GameState.psynergyName(id), null, 0);
+                b.size = size;
                 b.inList = true;
                 b.rect.set(x, yy, x + cw, yy + rh);
                 buttons.add(b);
@@ -763,8 +762,7 @@ final class CompanionView extends View {
             float thumbH = Math.max(24 * dp, trackH * trackH / content);
             float thumbY = listTop + (trackH - thumbH) * (scrollY / maxScroll);
             tmp.set(w - 4 * dp, thumbY, w - 1 * dp, thumbY + thumbH);
-            fill.setColor(TEXT_3);
-            c.drawRoundRect(tmp, 2 * dp, 2 * dp, fill);
+            text.rect(c, tmp.left, tmp.top, tmp.right, tmp.bottom, text.highlight());
         }
     }
 
@@ -793,9 +791,9 @@ final class CompanionView extends View {
         layoutRow(bar, pad, w - pad, pad, bh);
         layoutRow(quickRow(), pad, w - pad, quickTop, 46 * dp);
 
-        fill.setColor(WorldMap.OUTSIDE_COLOR);
-        c.drawRoundRect(area, 10 * dp, 10 * dp, fill);
+        text.rect(c, area.left, area.top, area.right, area.bottom, WorldMap.OUTSIDE_COLOR);
         if (worldImage == null && closeUp == null) {
+            text.window(c, area, GameLook.NORMAL);
             centerText(c, outside ? "Drawing the map…" : "Step out onto the world map to see it here",
                     w / 2, area.centerY(), 14, TEXT_2);
             return;
@@ -806,6 +804,7 @@ final class CompanionView extends View {
         float oy = area.top + camera.toPanelY(0);
         c.save();
         c.clipRect(area);
+        c.save();
         if (main) {
             c.clipRect(ox + WorldMap.LEFT * 8 * scale, oy + WorldMap.TOP * 8 * scale,
                     ox + WorldMap.RIGHT * 8 * scale, oy + WorldMap.BOTTOM * 8 * scale);
@@ -822,15 +821,17 @@ final class CompanionView extends View {
             tmp.set(x, y, x + closeUp.getWidth() * s, y + closeUp.getHeight() * s);
             c.drawBitmap(closeUp, null, tmp, smooth);
         }
+        c.restore(); // names may stick out over the edge of the world
         float px = ox + mapX * scale;
         float py = oy + mapY * scale;
         boolean near = scale >= camera.closeScale() * 0.5f;
         drawPlaces(c, area, ox, oy, scale, near, px, py);
         drawParty(c, px, py);
         c.restore();
+        text.frame(c, area);
         if (!camera.follow) {
             Btn find = new Btn(T_FIND, 0, "Find me", null, 1);
-            find.rect.set(area.right - 104 * dp, area.bottom - 48 * dp, area.right - 8 * dp, area.bottom - 8 * dp);
+            find.rect.set(area.right - 112 * dp, area.bottom - 52 * dp, area.right - 12 * dp, area.bottom - 12 * dp);
             buttons.add(find);
         }
     }
@@ -860,8 +861,6 @@ final class CompanionView extends View {
         List<android.graphics.RectF> used = new ArrayList<>();
         used.add(new android.graphics.RectF(px - 11 * dp, py - 11 * dp, px + 11 * dp, py + 11 * dp));
         text.setTextSize((close ? 13 : 10) * dp);
-        bold(true);
-        android.graphics.Paint.FontMetrics fm = text.getFontMetrics();
         java.util.Set<String> shown = new java.util.HashSet<>();
         for (int i : order) {
             float x = ox + places[i].x * 8 * scale;
@@ -870,7 +869,7 @@ final class CompanionView extends View {
             if (!area.contains(x, y) || shown.contains(places[i].name)) {
                 continue;
             }
-            float th = fm.descent - fm.ascent;
+            float th = text.height();
             float[][] spots = {{x + r + 4 * dp, y - th / 2}, {x - r - 4 * dp - tw, y - th / 2},
                 {x - tw / 2, y - r - 3 * dp - th}, {x - tw / 2, y + r + 3 * dp}};
             for (float[] spot : spots) {
@@ -882,20 +881,12 @@ final class CompanionView extends View {
                 if (free) {
                     used.add(box);
                     shown.add(places[i].name);
-                    text.setColor(0xFF000000);
-                    float o = 1.2f * dp;
-                    float base = spot[1] - fm.ascent;
-                    c.drawText(places[i].name, spot[0] - o, base, text);
-                    c.drawText(places[i].name, spot[0] + o, base, text);
-                    c.drawText(places[i].name, spot[0], base - o, text);
-                    c.drawText(places[i].name, spot[0], base + o, text);
-                    text.setColor(0xFFFFFFFF);
-                    c.drawText(places[i].name, spot[0], base, text);
+                    text.setColor(TEXT);
+                    text.drawOutlined(c, places[i].name, spot[0], spot[1] + th * 7 / 8);
                     break;
                 }
             }
         }
-        bold(false);
     }
 
     private long distance(WorldMap.Place p) {
@@ -919,7 +910,7 @@ final class CompanionView extends View {
             arrow.lineTo(-s * 0.35f, 0);
             arrow.lineTo(-s * 0.75f, -s * 0.75f);
             arrow.close();
-            fill.setColor(pass == 0 ? 0xFFFFFFFF : RED);
+            fill.setColor(pass == 0 ? 0xFFFFFFFF : 0xFFE5533D);
             c.drawPath(arrow, fill);
         }
         c.restore();
@@ -1010,7 +1001,13 @@ final class CompanionView extends View {
         float gap = 6 * dp;
         float bw = (right - left - (r.size() - 1) * gap) / r.size();
         float x = left;
+        // One size for the whole row: the biggest that fits all of its labels.
+        float size = 16;
         for (Btn b : r) {
+            size = Math.min(size, fitText(b.label, size, bw - 12 * text.unit()));
+        }
+        for (Btn b : r) {
+            b.size = size;
             b.rect.set(x, y, x + bw, y + bh);
             buttons.add(b);
             x += bw + gap;
@@ -1035,35 +1032,28 @@ final class CompanionView extends View {
     }
 
     private void drawButton(Canvas c, Btn b) {
-        int color;
-        switch (b.style) {
-            case 1: color = BUTTON_ON; break;
-            case 2: color = BUTTON_WARN; break;
-            case 3: color = CARD_DIM; break;
-            default: color = BUTTON; break;
-        }
+        int kind = b.style; // the same order: normal, chosen, warning, disabled
         if (b == pressed && b.style != 3) {
-            color = BUTTON_PRESSED;
+            kind = GameLook.PRESSED;
         }
-        fill.setColor(color);
-        c.drawRoundRect(b.rect, 10 * dp, 10 * dp, fill);
-        int textColor = b.style == 3 ? TEXT_3 : TEXT;
+        text.window(c, b.rect, kind);
+        int textColor = b.style == 3 ? TEXT_3 : (b.style == 2 ? YELLOW : TEXT);
+        float edge = 6 * text.unit();
+        float inner = b.rect.width() - 2 * edge;
         if (b.sub == null) {
-            float size = fitText(b.label, 14, b.rect.width() - 10 * dp);
+            fitText(b.label, b.size, inner);
             text.setColor(textColor);
             text.setTextAlign(Paint.Align.CENTER);
-            c.drawText(b.label, b.rect.centerX(), b.rect.centerY() + size * dp * 0.35f, text);
+            text.draw(c, b.label, b.rect.centerX(), text.centered(b.rect.centerY()));
             text.setTextAlign(Paint.Align.LEFT);
         } else {
-            float inner = b.rect.width() - 16 * dp;
-            bold(true);
-            fitText(b.label, 13, inner);
+            float left = b.rect.left + edge + 2 * dp;
+            fitText(b.label, 13, inner - 4 * dp);
             text.setColor(textColor);
-            c.drawText(b.label, b.rect.left + 8 * dp, b.rect.centerY() - 2 * dp, text);
-            bold(false);
-            float subSize = fitText(b.sub, 12, inner);
-            text.setColor(b.dimSub ? TEXT_3 : (b.style == 2 ? TEXT : TEXT_2));
-            c.drawText(b.sub, b.rect.left + 8 * dp, b.rect.centerY() + subSize * dp + 1 * dp, text);
+            text.draw(c, b.label, left, b.rect.centerY() - 2 * dp);
+            fitText(b.sub, 12, inner - 4 * dp);
+            text.setColor(b.dimSub ? TEXT_3 : (b.style == 1 ? TEXT : YELLOW));
+            text.draw(c, b.sub, left, b.rect.centerY() + text.height() + 1 * dp);
         }
     }
 
@@ -1085,7 +1075,7 @@ final class CompanionView extends View {
         for (String word : words) {
             String trial = line.length() == 0 ? word : line + " " + word;
             if (text.measureText(trial) > right - left && line.length() > 0) {
-                c.drawText(line.toString(), left, y, text);
+                text.draw(c, line.toString(), left, y);
                 y += lineHeight;
                 line = new StringBuilder(word);
             } else {
@@ -1093,7 +1083,7 @@ final class CompanionView extends View {
             }
         }
         if (line.length() > 0) {
-            c.drawText(line.toString(), left, y, text);
+            text.draw(c, line.toString(), left, y);
         }
         return y;
     }
@@ -1125,36 +1115,33 @@ final class CompanionView extends View {
 
     private void drawPartyCard(Canvas c, GameState.Fighter f, float x, float y, float w, float h) {
         tmp.set(x, y, x + w, y + h);
-        fill.setColor(CARD);
-        c.drawRoundRect(tmp, 12 * dp, 12 * dp, fill);
-        float p = 10 * dp;
+        text.window(c, tmp, GameLook.NORMAL);
+        float p = 12 * dp;
         float line = Math.max(14 * dp, h / 6.2f);
         float ty = y + p + line * 0.75f;
 
-        bold(true);
         text.setTextSize(Math.min(16 * dp, line * 0.95f));
-        text.setColor(TEXT);
-        c.drawText(f.name, x + p, ty, text);
-        bold(false);
+        text.setColor(nameColor(f));
+        text.draw(c, f.name, x + p, ty);
         text.setTextAlign(Paint.Align.RIGHT);
         if (f.down()) {
             text.setColor(RED);
-            c.drawText("Down", x + w - p, ty, text);
+            text.draw(c, "Down", x + w - p, ty);
         } else {
             text.setColor(TEXT_2);
-            c.drawText("Lv " + f.level, x + w - p, ty, text);
+            text.draw(c, "Lv " + f.level, x + w - p, ty);
         }
         text.setTextAlign(Paint.Align.LEFT);
 
         float by = ty + line * 0.45f;
-        bar(c, x + p, by, w - 2 * p, 7 * dp, f.hp, f.maxHp, hpColor(f));
+        bar(c, x + p, by, w - 2 * p, 7 * dp, f.hp, f.maxHp);
         small(c, "HP", f.hp + "/" + f.maxHp, x + p, x + w - p, by + 7 * dp + line * 0.75f);
         by += 7 * dp + line;
-        bar(c, x + p, by, w - 2 * p, 7 * dp, f.pp, f.maxPp, BLUE);
+        bar(c, x + p, by, w - 2 * p, 7 * dp, f.pp, f.maxPp);
         small(c, "PP", f.pp + "/" + f.maxPp, x + p, x + w - p, by + 7 * dp + line * 0.75f);
 
         float dy = by + 7 * dp + line * 1.7f;
-        if (dy < y + h - 4 * dp) {
+        if (dy < y + h - 5 * text.unit()) {
             float slot = (w - 2 * p) / 4;
             text.setTextSize(12 * dp);
             for (int e = 0; e < 4; e++) {
@@ -1166,27 +1153,21 @@ final class CompanionView extends View {
                     label += " (" + f.djinnStandby[e] + ")";
                 }
                 text.setColor(TEXT_2);
-                c.drawText(label, dx + 13 * dp, dy, text);
+                text.draw(c, label, dx + 13 * dp, dy);
             }
         }
     }
 
     private void drawBattle(Canvas c, GameState s, float left, float right, float top, float bottom) {
-        bold(true);
         text.setTextSize(14 * dp);
         text.setColor(TEXT_2);
-        c.drawText("Turn order", left, top + 14 * dp, text);
-        bold(false);
+        text.draw(c, "Turn order", left, top + 14 * dp);
         String chip = s.locked ? "Locked in" : "Predicted";
-        int chipColor = s.locked ? GREEN : AMBER;
+        int chipColor = s.locked ? GREEN : YELLOW;
         text.setTextSize(12 * dp);
-        float cwid = text.measureText(chip) + 16 * dp;
-        tmp.set(right - cwid, top, right, top + 20 * dp);
-        fill.setColor(withAlpha(chipColor, 0x33));
-        c.drawRoundRect(tmp, 8 * dp, 8 * dp, fill);
         text.setColor(chipColor);
-        text.setTextAlign(Paint.Align.CENTER);
-        c.drawText(chip, tmp.centerX(), tmp.centerY() + 4 * dp, text);
+        text.setTextAlign(Paint.Align.RIGHT);
+        text.draw(c, chip, right, top + 14 * dp);
         text.setTextAlign(Paint.Align.LEFT);
 
         float y = top + 28 * dp;
@@ -1227,54 +1208,45 @@ final class CompanionView extends View {
 
     private void drawBattleCard(Canvas c, GameState.Fighter f, float x, float y, float w, float h, boolean enemy) {
         tmp.set(x, y, x + w, y + h);
-        fill.setColor(f.acted || f.down() ? CARD_DIM : CARD);
-        c.drawRoundRect(tmp, 10 * dp, 10 * dp, fill);
-        if (f.current) {
-            stroke.setColor(TEXT);
-            stroke.setStrokeWidth(2 * dp);
-            tmp.inset(1 * dp, 1 * dp);
-            c.drawRoundRect(tmp, 10 * dp, 10 * dp, stroke);
-        }
-        float p = 8 * dp;
-        float r = 11 * dp;
+        text.window(c, tmp, f.current ? GameLook.CHOSEN : (f.acted || f.down() ? GameLook.DISABLED : GameLook.NORMAL));
+        float p = 9 * dp;
+        float r = 9 * dp;
         float cx = x + p + r;
         float cy = y + p + r;
-        int badge = enemy ? RED : BLUE;
-        fill.setColor(withAlpha(badge, f.turn > 0 ? 0x44 : 0x18));
-        c.drawCircle(cx, cy, r, fill);
+        tmp.set(cx - r, cy - r, cx + r, cy + r);
+        text.inset(c, tmp);
         text.setTextSize(12 * dp);
-        bold(true);
-        text.setColor(f.turn > 0 ? badge : TEXT_2);
+        text.setColor(f.turn > 0 ? (enemy ? RED : YELLOW) : TEXT_3);
         text.setTextAlign(Paint.Align.CENTER);
-        c.drawText(f.turn > 0 ? String.valueOf(f.turn) : "–", cx, cy + 4 * dp, text);
+        text.draw(c, f.turn > 0 ? String.valueOf(f.turn) : "–", cx, text.centered(cy));
         text.setTextAlign(Paint.Align.LEFT);
 
         text.setTextSize(14 * dp);
-        text.setColor(f.acted || f.down() ? TEXT_2 : TEXT);
-        c.drawText(f.name, cx + r + 6 * dp, cy + 5 * dp, text);
-        bold(false);
+        text.setColor(f.acted || f.down() ? TEXT_3 : (enemy ? TEXT : nameColor(f)));
+        text.draw(c, f.name, cx + r + 6 * dp, text.centered(cy));
 
         text.setTextSize(12 * dp);
         text.setTextAlign(Paint.Align.RIGHT);
         text.setColor(TEXT_2);
         String right = "AGL " + f.agl;
         if (enemy) {
-            right += " · " + f.hp + "/" + f.maxHp;
+            right += "  HP " + f.hp + "/" + f.maxHp;
         }
-        c.drawText(right, x + w - p, cy + 4 * dp, text);
+        text.draw(c, right, x + w - p, text.centered(cy));
         text.setTextAlign(Paint.Align.LEFT);
 
-        float by = cy + r + 5 * dp;
-        bar(c, x + p, by, w - 2 * p, (enemy ? 7 : 6) * dp, f.hp, f.maxHp, enemy ? RED : hpColor(f));
+        float inside = y + h - 6 * text.unit(); // where the frame begins
+        float by = Math.min(cy + r + 5 * dp, inside - (enemy ? 7 : 6) * dp);
+        bar(c, x + p, by, w - 2 * p, (enemy ? 7 : 6) * dp, f.hp, f.maxHp);
 
         float chipY = by + 10 * dp;
         float chipX = x + p;
-        if (!enemy && chipY + 12 * dp < y + h) {
+        if (!enemy && chipY + 10 * dp < inside + 2 * dp) {
             text.setTextSize(11 * dp);
             text.setColor(TEXT_2);
-            c.drawText(f.hp + "/" + f.maxHp + (f.down() ? " · Down" : ""), chipX, chipY + 9 * dp, text);
+            text.draw(c, "HP " + f.hp + "/" + f.maxHp + (f.down() ? "  Down" : ""), chipX, chipY + 9 * dp);
         }
-        if (enemy && chipY + 16 * dp < y + h + 2 * dp) {
+        if (enemy && chipY + 11 * dp < inside + 2 * dp) {
             if (f.down()) {
                 chipX = chip(c, "Down", RED, chipX, chipY);
             }
@@ -1286,33 +1258,21 @@ final class CompanionView extends View {
 
     private float chip(Canvas c, String label, int color, float x, float y) {
         text.setTextSize(11 * dp);
-        float w = text.measureText(label) + 12 * dp;
-        tmp.set(x, y, x + w, y + 17 * dp);
-        fill.setColor(withAlpha(color, 0x33));
-        c.drawRoundRect(tmp, 6 * dp, 6 * dp, fill);
         text.setColor(color);
-        c.drawText(label, x + 6 * dp, y + 12.5f * dp, text);
-        return x + w + 5 * dp;
+        text.draw(c, label, x, y + 10 * dp);
+        return x + text.measureText(label) + 10 * dp;
     }
 
-    private void bar(Canvas c, float x, float y, float w, float h, int v, int max, int color) {
-        tmp.set(x, y, x + w, y + h);
-        fill.setColor(TRACK);
-        c.drawRoundRect(tmp, h / 2, h / 2, fill);
-        if (max > 0 && v > 0) {
-            float fw = w * Math.min(1f, v / (float) max);
-            tmp.set(x, y, x + Math.max(h, fw), y + h);
-            fill.setColor(color);
-            c.drawRoundRect(tmp, h / 2, h / 2, fill);
-        }
+    private void bar(Canvas c, float x, float y, float w, float h, int v, int max) {
+        text.meter(c, x, y, w, h, v, max);
     }
 
     private void small(Canvas c, String label, String value, float left, float right, float y) {
         text.setTextSize(11 * dp);
         text.setColor(TEXT_2);
-        c.drawText(label, left, y, text);
+        text.draw(c, label, left, y);
         text.setTextAlign(Paint.Align.RIGHT);
-        c.drawText(value, right, y, text);
+        text.draw(c, value, right, y);
         text.setTextAlign(Paint.Align.LEFT);
     }
 
@@ -1320,24 +1280,14 @@ final class CompanionView extends View {
         text.setTextSize(sizeDp * dp);
         text.setColor(color);
         text.setTextAlign(Paint.Align.CENTER);
-        c.drawText(s, x, y, text);
+        text.draw(c, s, x, y);
         text.setTextAlign(Paint.Align.LEFT);
     }
 
-    private void bold(boolean b) {
-        text.setTypeface(b ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-    }
-
-    private static int hpColor(GameState.Fighter f) {
-        if (f.maxHp <= 0) {
-            return GREEN;
-        }
-        float r = f.hp / (float) f.maxHp;
-        return r > 0.5f ? GREEN : (r > 0.25f ? AMBER : RED);
-    }
-
-    private static int withAlpha(int color, int alpha) {
-        return (color & 0x00FFFFFF) | (alpha << 24);
+    /** Names turn yellow when someone is getting weak, and red when they're about to fall. */
+    private static int nameColor(GameState.Fighter f) {
+        float r = f.maxHp > 0 ? f.hp / (float) f.maxHp : 1;
+        return r > 0.5f ? TEXT : (r > 0.25f ? YELLOW : RED);
     }
 
     // ---------------------------------------------------------------- touch

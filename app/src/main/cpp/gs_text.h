@@ -15,4 +15,9 @@ void gs_text_close(GsText*);
 // Decodes string `index` as printable ASCII into out. Returns its length, or -1 on failure.
 int gs_text_get(GsText*, int index, char* out, size_t outSize);
 
+// Finds the game's menu lettering. For each of the letters from the space (32) up to 255, out gets eight rows of
+// pixels (bit 0 = leftmost) and then the letter's width. Returns false if there's none like that in the ROM.
+#define GS_FONT_LETTERS 224
+bool gs_text_font(GsText*, uint8_t* out);
+
 #endif

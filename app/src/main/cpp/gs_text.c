@@ -239,3 +239,77 @@ int gs_text_get(GsText* g, int index, char* out, size_t outSize) {
 	out[len] = 0;
 	return (int) len;
 }
+
+static int tileAt(const uint8_t* tiles, int c, int x, int y) {
+	uint8_t two = tiles[c * 32 + y * 4 + x / 2];
+	return x & 1 ? two >> 4 : two & 15;
+}
+
+/** Columns from the left edge up to and including the last one a letter uses; 0 = empty, -1 = not a letter. */
+static int letterExtent(const uint8_t* tiles, int c) {
+	int extent = 0;
+	for (int y = 0; y < 8; y++) {
+		for (int x = 0; x < 8; x++) {
+			int v = tileAt(tiles, c, x, y);
+			if (v > 4) {
+				return -1;
+			}
+			if (v == 1 && x + 1 > extent) {
+				extent = x + 1;
+			}
+		}
+	}
+	return extent;
+}
+
+bool gs_text_font(GsText* g, uint8_t* out) {
+	const uint8_t* rom = g->rom;
+	uint32_t same = 0;
+	for (uint32_t at = 4; at + (GS_FONT_LETTERS + 1) * 32 <= g->size; at += 4) {
+		// The space comes first, one flat background colour; the "!" after it isn't.
+		uint32_t flat = rd32(rom, g->size, at);
+		same = flat == rd32(rom, g->size, at - 4) ? same + 4 : 4;
+		if (same < 32 || (flat != 0x44444444 && flat) || rd32(rom, g->size, at + 4) == flat) {
+			continue;
+		}
+		const uint8_t* tiles = rom + at + 4 - 32;
+		int extent[GS_FONT_LETTERS];
+		bool good = true;
+		for (int c = 0; c < 95 && good; c++) {
+			extent[c] = letterExtent(tiles, c);
+			good = c ? extent[c] > 0 : extent[c] == 0;
+		}
+		// Shapes that set letters apart from other small pictures
+		good = good && extent['i' - 32] < extent['m' - 32] && extent['l' - 32] < extent['W' - 32]
+				&& extent['.' - 32] < extent['M' - 32] && tileAt(tiles, '.' - 32, 0, 0) != 1;
+		if (!good) {
+			continue;
+		}
+		for (int c = 95; c < GS_FONT_LETTERS; c++) {
+			extent[c] = at + (uint32_t) (c + 1) * 32 <= g->size ? letterExtent(tiles, c) : -1;
+		}
+		// How far each letter moves the next one along: a table of bytes that fits all of them.
+		uint32_t widths = 0;
+		for (uint32_t w = 0; w + GS_FONT_LETTERS <= g->size && !widths; w++) {
+			int c = 0;
+			while (c < 95 && rom[w + c] >= (c ? extent[c] : 3) && rom[w + c] <= (c ? extent[c] + 3 : 6)) {
+				c++;
+			}
+			widths = c == 95 ? w : 0;
+		}
+		for (int c = 0; c < GS_FONT_LETTERS; c++) {
+			int e = extent[c] < 0 ? 0 : extent[c];
+			int width = widths && rom[widths + c] >= e && rom[widths + c] <= 8 && (c < 95 || e) ? rom[widths + c] : (c ? (e ? e + 1 : 0) : 4);
+			for (int y = 0; y < 8; y++) {
+				uint8_t row = 0;
+				for (int x = 0; x < 8 && e; x++) {
+					row |= (uint8_t) ((tileAt(tiles, c, x, y) == 1) << x);
+				}
+				out[c * 9 + y] = row;
+			}
+			out[c * 9 + 8] = (uint8_t) width;
+		}
+		return true;
+	}
+	return false;
+}

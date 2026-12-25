@@ -66,6 +66,8 @@ final class Emulator {
     static native boolean nativeTextOpen(String romPath);
     /** Decodes one string from the ROM, or null. */
     static native String nativeTextGet(int index);
+    /** The game's own lettering, read from the open ROM (see gs_text.h), or null. */
+    static native byte[] nativeTextFont();
 
     static native boolean nativeSaveState(String path);
     static native boolean nativeLoadState(String path);

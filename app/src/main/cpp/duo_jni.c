@@ -70,6 +70,19 @@ JNIEXPORT jstring JNICALL Java_com_fmelki_duoscreen_Emulator_nativeTextGet(JNIEn
 
 #define FN(name) Java_com_fmelki_duoscreen_Emulator_##name
 
+JNIEXPORT jbyteArray JNICALL FN(nativeTextFont)(JNIEnv* env, jclass cls) {
+	(void) cls;
+	uint8_t font[GS_FONT_LETTERS * 9];
+	if (!g_text || !gs_text_font(g_text, font)) {
+		return NULL;
+	}
+	jbyteArray out = (*env)->NewByteArray(env, sizeof(font));
+	if (out) {
+		(*env)->SetByteArrayRegion(env, out, 0, sizeof(font), (const jbyte*) font);
+	}
+	return out;
+}
+
 JNIEXPORT jboolean JNICALL FN(nativeOpen)(JNIEnv* env, jclass cls, jstring rom, jstring save) {
 	(void) cls;
 	if (g_duo) {
