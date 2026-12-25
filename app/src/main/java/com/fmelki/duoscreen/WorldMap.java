@@ -114,21 +114,28 @@ final class WorldMap {
         }
     }
 
+    /** Draws one more strip of the world, if there's any left to do. Called every frame: small steps never hold up the sound. */
+    void drawStrip() {
+        if (row < 0 || !outside || !Emulator.nativeWorldRow(row, world)) {
+            return; // or try this one again next time
+        }
+        if (++row == 32) {
+            row = -1;
+            int[] done = world; // finished: a new map gets a new array
+            Thread finish = new Thread(() -> {
+                tidyEdges(done);
+                host.drawn(done);
+            }, "duoscreen-map");
+            finish.setPriority(Thread.MIN_PRIORITY);
+            finish.start();
+        }
+    }
+
     private void drawSome() {
         if (world == null || state[2] != hash) {
             hash = state[2];
             world = new int[SIZE * SIZE];
             row = 0;
-        }
-        for (int i = 0; i < 4 && row >= 0; i++) {
-            if (!Emulator.nativeWorldRow(row, world)) {
-                return; // try this row again next time
-            }
-            if (++row == 32) {
-                row = -1;
-                tidyEdges();
-                host.drawn(world);
-            }
         }
         if (host.wantsCloseUp() && (viewX < 0 || Math.abs(x - viewX) + Math.abs(y - viewY) >= VIEW_STEP)) {
             int[] view = new int[VIEW_W * VIEW_H];
@@ -143,7 +150,7 @@ final class WorldMap {
     }
 
     /** Beyond the edge of the world is empty space and speckled near-white filler. Shows both as plain dark. */
-    private void tidyEdges() {
+    private static void tidyEdges(int[] world) {
         int n = SIZE / 2; // works on 2x2 squares
         int[] sums = new int[(n + 1) * (n + 1)]; // how many squares above and to the left are empty or filler
         boolean[] sea = new boolean[n * n];

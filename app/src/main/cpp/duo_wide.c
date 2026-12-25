@@ -114,6 +114,11 @@ struct DuoWide {
 	int structStride;
 	bool structBackwards; // records run from background 3 to 1
 	int rescanIn;
+	uint32_t scanAt;      // where the search for them goes on next frame, 0 = from the start
+	unsigned scanStep;
+	uint32_t hintAt;      // where they were last time; the game keeps them in one place
+	int hintStride;
+	bool hintBackwards;
 	bool bounded;
 	int camX, minX, maxX;
 	int camY, minY, maxY;
@@ -186,6 +191,9 @@ static inline int layerY(const struct Layer* l, int y) {
 	return l->offY + ((l->y - l->offY + y) & l->maskY);
 }
 
+#define SCAN_WORK 6000 // tiles compared and places tried per frame while searching
+static int s_scanWork;
+
 /** How many of the on-screen tiles match the room data if the layer sits where l says. */
 static int roomMatches(const DuoWide* w, int bg, const struct Layer* l, int step, int* total) {
 	uint16_t cnt = io(w, 0x08 + bg * 2);
@@ -201,6 +209,7 @@ static int roomMatches(const DuoWide* w, int bg, const struct Layer* l, int step
 			n++;
 		}
 	}
+	s_scanWork += n;
 	*total = n;
 	return hits;
 }
@@ -310,33 +319,59 @@ static void readBounds(DuoWide* w) {
 	}
 }
 
-static bool scanForLayers(DuoWide* w) {
-	static const int strides[] = {0x38, 0x30, 0x34, 0x3C, 0x2C, 0x28};
-	uint16_t dispcnt = io(w, 0);
-	int first = -1;
-	for (int bg = 1; bg < 4 && first < 0; bg++) {
-		if (dispcnt & (0x100 << bg)) {
-			first = bg;
-		}
-	}
-	if (first < 0) {
+static bool tryLayers(DuoWide* w, uint32_t off, int stride, bool backwards) {
+	s_scanWork++;
+	if (!readLayers(w, off, stride, backwards, false) || !readLayers(w, off, stride, backwards, true)) {
 		return false;
 	}
-	for (unsigned s = 0; s < sizeof(strides) / sizeof(*strides); s++) {
-		for (uint32_t off = 0x28000; off + 0x100 < EWRAM_SIZE; off += 4) {
+	w->structAt = off;
+	w->structStride = stride;
+	w->structBackwards = backwards;
+	readBounds(w);
+	if (!w->bounded) {
+		w->structAt = 0;
+		return false;
+	}
+	w->hintAt = off;
+	w->hintStride = stride;
+	w->hintBackwards = backwards;
+	return true;
+}
+
+/** Searches the game's memory for the layer records, a little per frame so the game never stalls. */
+static bool scanForLayers(DuoWide* w) {
+	static const int strides[] = {0x38, 0x30, 0x34, 0x3C, 0x2C, 0x28};
+	if (!(io(w, 0) & 0x0E00)) {
+		return false;
+	}
+	if (w->hintAt && tryLayers(w, w->hintAt, w->hintStride, w->hintBackwards)) {
+		w->scanAt = 0;
+		return true;
+	}
+	if (w->rescanIn > 0) {
+		w->rescanIn--;
+		return false;
+	}
+	if (!w->scanAt) {
+		w->scanAt = 0x28000;
+		w->scanStep = 0;
+	}
+	s_scanWork = 0;
+	for (; w->scanStep < sizeof(strides) / sizeof(*strides); w->scanStep++, w->scanAt = 0x28000) {
+		for (; w->scanAt + 0x100 < EWRAM_SIZE; w->scanAt += 4) {
+			if (s_scanWork > SCAN_WORK) {
+				return false; // more next frame
+			}
 			for (int back = 1; back >= 0; back--) {
-				if (readLayers(w, off, strides[s], back, false) && readLayers(w, off, strides[s], back, true)) {
-					w->structAt = off;
-					w->structStride = strides[s];
-					w->structBackwards = back;
-					readBounds(w);
-					if (w->bounded) {
-						return true;
-					}
+				if (tryLayers(w, w->scanAt, strides[w->scanStep], back)) {
+					w->scanAt = 0;
+					return true;
 				}
 			}
 		}
 	}
+	w->scanAt = 0;
+	w->rescanIn = 20;
 	w->structAt = 0;
 	return false;
 }
@@ -397,13 +432,8 @@ static bool findRoom(DuoWide* w) {
 			return true;
 		}
 	}
-	if (w->rescanIn > 0) {
-		w->rescanIn--;
-	} else {
-		w->rescanIn = 20;
-		if (scanForLayers(w)) {
-			return true;
-		}
+	if (scanForLayers(w)) {
+		return true;
 	}
 	return !w->structAt && matchByTiles(w);
 }
@@ -2199,6 +2229,7 @@ void wide_forget(DuoWide* w) {
 	}
 	w->structAt = 0;
 	w->rescanIn = 0;
+	w->scanAt = 0;
 	w->mode = 0;
 	w->shownMode = 0;
 	w->haveBlocks = false;

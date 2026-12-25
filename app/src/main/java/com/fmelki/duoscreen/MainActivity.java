@@ -1578,6 +1578,9 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         private final WorldMap worldMap = profile.supported() ? new WorldMap(worldHost(game)) : null;
 
         private void maybeReadState() {
+            if (worldMap != null && !linkMode) {
+                worldMap.drawStrip();
+            }
             if (frames - lastRead < 6) {
                 return;
             }
