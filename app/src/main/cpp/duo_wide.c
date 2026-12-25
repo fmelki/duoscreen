@@ -59,6 +59,13 @@ struct World {
 };
 
 /** Where the game last put a sprite, before the console cut its position down to 8 bits. */
+// Where the drawn artwork really stops: left, right, top, bottom. Learned while playing, kept for the room.
+struct Edges {
+	bool known[4];
+	bool refuted[4]; // the screen went past it after all, so don't guess again
+	int at[4]; // position on the unwrapped layer, just past the last artwork (or on the first)
+};
+
 struct Placed {
 	int16_t x, y;
 	uint32_t frame;
@@ -82,6 +89,13 @@ struct DuoWide {
 	// Room coordinates for each column of the row being drawn, when part of it lies past the room's edge
 	bool remapped;
 	int16_t rowX[MAX_COLUMNS], rowY[MAX_COLUMNS];
+	struct Edges roomEdge;      // of the room itself
+	struct Edges ownEdge[4];    // of backdrops that move on their own
+	int roomKey[4];             // the limits these were learned with
+	int lastCamX, lastCamY;
+	bool flat[4];               // this side of the room mostly borders on nothing
+	int flatX[4], flatY[4];     // a spot of that nothing
+	int studied;                // frames spent in this room, up to the point where the sides are settled
 	struct {
 		uint32_t off;
 		int kind;
@@ -114,6 +128,7 @@ struct DuoWide {
 	bool haveBlocks;
 	uint32_t strangeFrom, strangeLast; // frame numbers
 	bool haveKept;
+	int keptMode;
 	bool menu;        // the game shows a menu over the kept scenery
 	int blackFor;
 	int plainFor;     // frames in a row with nothing known around the screen
@@ -606,32 +621,190 @@ static inline uint16_t tilePixel(const DuoWide* w, uint16_t cnt, uint16_t entry,
 	return idx ? w->gba->video.palette[idx] | SOLID : 0;
 }
 
-/** True if the tile at this spot of the room is one flat colour (or nothing) on every layer. */
-static bool plainAt(const DuoWide* w, int x, int y) {
-	uint16_t dispcnt = io(w, 0);
-	for (int bg = 1; bg < 4; bg++) {
-		const struct Layer* l = &w->layer[bg];
-		if (!(dispcnt & (0x100 << bg)) || !l->follows) {
-			continue;
+/** What a layer's tile at (px, py) looks like: 0 = scenery, 1 = one dark colour or almost black, 2 = nothing. */
+static int tileKind(const DuoWide* w, int bg, int px, int py) {
+	uint16_t cnt = io(w, 0x08 + bg * 2);
+	uint16_t entry = roomTile(w, px >> 3, py >> 3);
+	uint32_t bytes = cnt & 0x80 ? 64 : 32;
+	uint32_t at = ((cnt >> 2) & 3) * 0x4000 + (entry & 0x3FF) * bytes;
+	if (at + bytes > 0x10000) {
+		return 2;
+	}
+	const uint8_t* tile = (const uint8_t*) w->gba->video.vram + at;
+	uint8_t first = tile[0];
+	bool same = (cnt & 0x80) || (first >> 4) == (first & 15);
+	for (uint32_t i = 1; i < bytes && same; i++) {
+		same = tile[i] == first;
+	}
+	if (same) {
+		if (!first) {
+			return 2;
 		}
-		uint16_t cnt = io(w, 0x08 + bg * 2);
-		uint16_t entry = roomTile(w, layerX(l, x - w->camX) >> 3, layerY(l, y - w->camY) >> 3);
-		uint32_t bytes = cnt & 0x80 ? 64 : 32;
-		uint32_t at = ((cnt >> 2) & 3) * 0x4000 + (entry & 0x3FF) * bytes;
-		if (at + bytes > 0x10000) {
-			continue;
-		}
-		uint8_t first = vr8(w, at);
-		if (!(cnt & 0x80) && (first >> 4) != (first & 15)) {
-			return false;
-		}
-		for (uint32_t i = 1; i < bytes; i++) {
-			if (vr8(w, at + i) != first) {
-				return false;
+		uint16_t c = w->gba->video.palette[cnt & 0x80 ? first : (first & 15) + (entry >> 12) * 16];
+		return (c & 31) <= 12 && ((c >> 5) & 31) <= 8 && ((c >> 10) & 31) <= 12 ? 1 : 0;
+	}
+	for (uint32_t i = 0; i < bytes * (cnt & 0x80 ? 1 : 2); i++) {
+		int idx = cnt & 0x80 ? tile[i] : (tile[i >> 1] >> ((i & 1) * 4)) & 15;
+		if (idx) {
+			uint16_t c = w->gba->video.palette[cnt & 0x80 ? idx : idx + (entry >> 12) * 16];
+			if ((c & 31) > 2 || ((c >> 5) & 31) > 2 || ((c >> 10) & 31) > 2) {
+				return 0;
 			}
 		}
 	}
-	return true;
+	return 1;
+}
+
+/** True if there's no scenery to see at this spot of the room: the frontmost layer with anything on it counts. */
+static bool plainAt(const DuoWide* w, int x, int y) {
+	uint16_t dispcnt = io(w, 0);
+	for (int prio = 0; prio < 4; prio++) {
+		for (int bg = 1; bg < 4; bg++) {
+			const struct Layer* l = &w->layer[bg];
+			if (!(dispcnt & (0x100 << bg)) || !l->follows || (io(w, 0x08 + bg * 2) & 3) != prio) {
+				continue;
+			}
+			int kind = tileKind(w, bg, layerX(l, x - w->camX), layerY(l, y - w->camY));
+			if (kind != 2) {
+				return kind == 1;
+			}
+		}
+	}
+	uint16_t back = w->gba->video.palette[0];
+	return (back & 31) <= 12 && ((back >> 5) & 31) <= 8 && ((back >> 10) & 31) <= 12;
+}
+
+/** Percentage of a layer's tiles along one screen column (or row) that hold nothing. */
+static int emptyShare(const DuoWide* w, int bg, bool column, int at) {
+	const struct Layer* l = &w->layer[bg];
+	int empty = 0;
+	int n = column ? LINES / 8 : 240 / 8;
+	for (int i = 0; i < n; i++) {
+		int along = i * 8 + 4;
+		empty += tileKind(w, bg, layerX(l, column ? at : along), layerY(l, column ? along : at)) == 2;
+	}
+	return empty * 100 / n;
+}
+
+/** Looks past each side of the screen for the place where a layer's artwork suddenly stops. */
+static void learnEdges(const DuoWide* w, int bg, int x, int y, struct Edges* e) {
+	const int most[4] = {-w->side, 240 + w->side, -w->tall, LINES + w->tall};
+	for (int k = 0; k < 4; k++) {
+		bool column = k < 2;
+		int here = column ? x : y;
+		int size = column ? 240 : LINES;
+		int dir = k & 1 ? 1 : -1;
+		if (e->known[k]) {
+			// Seen on the real screen after all, so it wasn't the end.
+			if (dir < 0 ? here < e->at[k] : here + size > e->at[k]) {
+				e->known[k] = false;
+				e->refuted[k] = true;
+			}
+			continue;
+		}
+		if (e->refuted[k]) {
+			continue;
+		}
+		// Tile borders in screen positions, going outwards from the last whole tile inside.
+		int border = dir < 0 ? -(here & 7) : size + ((8 - ((here + size) & 7)) & 7);
+		int inside = emptyShare(w, bg, column, dir < 0 ? border + 12 : border - 12);
+		for (; dir < 0 ? border > most[k] : border < most[k]; border += dir * 8) {
+			int next = emptyShare(w, bg, column, dir < 0 ? border - 4 : border + 4);
+			if ((inside <= 40 && next >= 95) || (inside <= 5 && next >= 60)) {
+				e->known[k] = true;
+				e->at[k] = here + border;
+				break;
+			}
+			inside = next;
+		}
+	}
+}
+
+/** Works out, for the room on screen, how its sides should be carried on. */
+static void studyRoom(DuoWide* w) {
+	int key[4] = {w->minX, w->maxX, w->minY, w->maxY};
+	if (memcmp(key, w->roomKey, sizeof(key)) || abs(w->camX - w->lastCamX) > 24 || abs(w->camY - w->lastCamY) > 24) {
+		memcpy(w->roomKey, key, sizeof(key));
+		memset(&w->roomEdge, 0, sizeof(w->roomEdge));
+		memset(w->ownEdge, 0, sizeof(w->ownEdge));
+		w->studied = 0;
+	}
+	w->lastCamX = w->camX;
+	w->lastCamY = w->camY;
+	uint16_t dispcnt = io(w, 0);
+	int ground = 0;
+	for (int bg = 1; bg < 4; bg++) {
+		const struct Layer* l = &w->layer[bg];
+		if (!(dispcnt & (0x100 << bg)) || !l->known) {
+			continue;
+		}
+		if (l->follows) {
+			if (!ground || (io(w, 0x08 + bg * 2) & 3) >= (io(w, 0x08 + ground * 2) & 3)) {
+				ground = bg;
+			}
+		} else {
+			learnEdges(w, bg, l->x - l->offX, l->y - l->offY, &w->ownEdge[bg]);
+		}
+	}
+	if (ground) {
+		learnEdges(w, ground, w->camX, w->camY, &w->roomEdge);
+	}
+	const struct Edges* e = &w->roomEdge;
+	if (e->known[0] && e->at[0] > w->minX) {
+		w->minX = e->at[0];
+	}
+	if (e->known[1] && e->at[1] < w->maxX) {
+		w->maxX = e->at[1];
+	}
+	if (e->known[2] && e->at[2] > w->minY) {
+		w->minY = e->at[2];
+	}
+	if (e->known[3] && e->at[3] < w->maxY) {
+		w->maxY = e->at[3];
+	}
+	// The room may still be loading or fading in: look again often at first. Later on, keep to it, as
+	// Psynergy effects tint the whole room.
+	if (w->studied > 180 || w->studied++ % 4) {
+		return;
+	}
+	int closed = 0;
+	int spare = -1;
+	for (int k = 0; k < 4; k++) {
+		int from = k < 2 ? w->minY : w->minX;
+		int to = k < 2 ? w->maxY : w->maxX;
+		int fixed = k == 0 ? w->minX : (k == 1 ? w->maxX - 1 : (k == 2 ? w->minY : w->maxY - 1));
+		int n = 0;
+		int plain = 0;
+		int run = 0;
+		int longest = 0;
+		for (int i = from + 4; i < to; i += 8) {
+			int px = k < 2 ? fixed : i;
+			int py = k < 2 ? i : fixed;
+			n++;
+			run = plainAt(w, px, py) ? run + 1 : 0;
+			plain += run > 0;
+			if (run > longest) {
+				longest = run; // well inside a stretch of nothing is the safest place to copy
+				w->flatX[k] = k < 2 ? fixed : i - (run / 2) * 8;
+				w->flatY[k] = k < 2 ? i - (run / 2) * 8 : fixed;
+			}
+		}
+		w->flat[k] = plain && plain * 100 >= n * 40;
+		if (plain * 100 >= n * 90) {
+			closed++;
+			spare = k;
+		}
+	}
+	if (closed >= 2) {
+		// Surrounded by darkness, like a cave or a house: no reflections anywhere.
+		for (int k = 0; k < 4; k++) {
+			if (!w->flat[k]) {
+				w->flat[k] = true;
+				w->flatX[k] = w->flatX[spare];
+				w->flatY[k] = w->flatY[spare];
+			}
+		}
+	}
 }
 
 static int reflectInto(int at, int min, int max) {
@@ -642,8 +815,8 @@ static int reflectInto(int at, int min, int max) {
 }
 
 /**
- * Past a room's own edge, memory holds other rooms. Carry this one on instead: plain darkness stays plain
- * darkness, and scenery is reflected, which keeps trees, cliffs and water whole.
+ * Past a room's own edge, memory holds other rooms. Carry this one on instead: a side that borders on
+ * darkness goes on dark, and scenery is reflected, which keeps trees, cliffs and water whole.
  */
 static void mapPastEdges(DuoWide* w, int y, int from, int to) {
 	int ry = w->camY + y;
@@ -653,24 +826,31 @@ static void mapPastEdges(DuoWide* w, int y, int from, int to) {
 	if (!w->remapped) {
 		return;
 	}
-	int edgeY = ry < w->minY ? w->minY : (ry >= w->maxY ? w->maxY - 1 : ry);
+	int rowSide = !rowOut ? -1 : (ry < w->minY ? 2 : 3);
 	int flipY = reflectInto(ry, w->minY, w->maxY);
-	int tile = INT32_MIN;
-	bool plainX = false;
-	bool plainY = false;
 	for (int x = from; x < to; x++) {
 		int rx = w->camX + x;
-		bool out = rx < w->minX || rx >= w->maxX;
-		int edgeX = rx < w->minX ? w->minX : (rx >= w->maxX ? w->maxX - 1 : rx);
-		if ((rx >> 3) != tile) {
-			tile = rx >> 3;
-			plainX = out && plainAt(w, edgeX, rowOut ? flipY : ry);
-			int col = !out ? rx : (plainX ? edgeX : reflectInto(rx, w->minX, w->maxX));
-			plainY = rowOut && plainAt(w, col, edgeY);
+		int side = rx < w->minX ? 0 : (rx >= w->maxX ? 1 : -1);
+		int k = side >= 0 && w->flat[side] ? side : (rowSide >= 0 && w->flat[rowSide] ? rowSide : -1);
+		if (k >= 0) {
+			w->rowX[x - from] = (int16_t) (w->flatX[k] - w->camX);
+			w->rowY[x - from] = (int16_t) (w->flatY[k] - w->camY);
+		} else {
+			w->rowX[x - from] = (int16_t) (reflectInto(rx, w->minX, w->maxX) - w->camX);
+			w->rowY[x - from] = (int16_t) (flipY - w->camY);
 		}
-		w->rowX[x - from] = (int16_t) ((!out ? rx : (plainX ? edgeX : reflectInto(rx, w->minX, w->maxX))) - w->camX);
-		w->rowY[x - from] = (int16_t) ((!rowOut ? ry : (plainY ? edgeY : flipY)) - w->camY);
 	}
+}
+
+/** Position on a backdrop that moves on its own, turned back at the end of its artwork. */
+static int withinOwn(const struct Edges* e, int first, int at) {
+	if (e->known[first] && at < e->at[first]) {
+		return 2 * e->at[first] - 1 - at;
+	}
+	if (e->known[first + 1] && at >= e->at[first + 1]) {
+		return 2 * e->at[first + 1] - 1 - at;
+	}
+	return at;
 }
 
 /** Text layer pixels for columns from..to of line y, into line[0...]. */
@@ -688,6 +868,7 @@ static void textLine(const DuoWide* w, int bg, int y, int from, int to, uint16_t
 	int lastRow = INT32_MIN;
 	uint16_t entry = 0;
 	bool remap = room && w->remapped && l->follows;
+	const struct Edges* own = room && w->bounded && !l->follows && !w->full ? &w->ownEdge[bg] : NULL;
 	for (int x = from; x < to; x++) {
 		uint16_t* out = &line[x - from];
 		if (bg == 0 && (x < 0 || x > 239)) {
@@ -696,8 +877,14 @@ static void textLine(const DuoWide* w, int bg, int y, int from, int to, uint16_t
 		}
 		int px, py;
 		if (room) {
-			px = layerX(l, remap ? w->rowX[x - from] : x);
-			py = layerY(l, remap ? w->rowY[x - from] : y);
+			int sideways = remap ? w->rowX[x - from] : x;
+			int down = remap ? w->rowY[x - from] : y;
+			if (own) {
+				sideways = withinOwn(own, 0, l->x - l->offX + x) - (l->x - l->offX);
+				down = withinOwn(own, 2, l->y - l->offY + y) - (l->y - l->offY);
+			}
+			px = layerX(l, sideways);
+			py = layerY(l, down);
 			if ((px >> 3) != lastTile || (py >> 3) != lastRow) {
 				lastTile = px >> 3;
 				lastRow = py >> 3;
@@ -1131,6 +1318,9 @@ static void startFrame(DuoWide* w) {
 	if (!(dispcnt & 0x80)) {
 		if ((dispcnt & 7) == 0 && findRoom(w)) {
 			w->mode = 1;
+			if (w->bounded) {
+				studyRoom(w);
+			}
 		} else if ((dispcnt & 7) == 2) {
 			w->mode = 2;
 			readWorld(w, w->lineAff[0][3]);
@@ -1413,6 +1603,24 @@ static void showSoft(DuoWide* w, bool uniform) {
 	}
 }
 
+/** True while menu windows hide (nearly) the whole of the game's own screen. */
+static bool menuCovers(DuoWide* w) {
+	uint16_t dispcnt = w->lineRegs[LINES - 1][0];
+	if ((dispcnt & 7) > 1 || !(dispcnt & 0x100)) {
+		return false;
+	}
+	uint16_t line[240];
+	int filled = 0;
+	for (int y = 2; y < LINES; y += 4) {
+		w->regs = w->lineRegs[y];
+		textLine(w, 0, y, 0, 240, line);
+		for (int x = 2; x < 240; x += 4) {
+			filled += line[x] >> 15;
+		}
+	}
+	return filled * 100 >= 40 * 60 * 88;
+}
+
 /** The last step of a frame: keeps good scenery, and fills in where there's none. */
 static void settleFrame(DuoWide* w) {
 	int width = 240 + 2 * w->side;
@@ -1427,10 +1635,31 @@ static void settleFrame(DuoWide* w) {
 		}
 	}
 	bool black = uniform && !(middle[0] & 0xFFFFFF);
-	if (w->mode == 1 || w->mode == 3) {
+	bool covered = !uniform && menuCovers(w);
+	if (black) {
+		w->roomKey[1] = -1; // a new room may follow
+	}
+	if (w->mode == 3) {
 		w->haveKept = false;
 		w->menu = false;
 		w->plainFor = black ? w->plainFor : 0;
+		return;
+	}
+	if (w->mode == 1) {
+		w->plainFor = black ? w->plainFor : 0;
+		if (!covered) {
+			memcpy(w->kept, w->out, (size_t) (width * (LINES + 2 * w->tall)) * sizeof(uint32_t));
+			w->haveKept = true;
+			w->keptMode = 1;
+			w->menu = false;
+			w->blackFor = 0;
+		} else if (w->haveKept) {
+			// Full-screen menus borrow the hidden room's tiles and colours for their icons.
+			w->menu = true;
+			showKept(w);
+		} else {
+			showSoft(w, false);
+		}
 		return;
 	}
 	if (w->mode == 2) {
@@ -1439,8 +1668,9 @@ static void settleFrame(DuoWide* w) {
 		if (worldSound(w)) {
 			memcpy(w->kept, w->out, (size_t) (width * (LINES + 2 * w->tall)) * sizeof(uint32_t));
 			w->haveKept = true;
+			w->keptMode = 2;
 			w->blackFor = 0;
-		} else if (w->haveKept) {
+		} else if (w->haveKept && w->keptMode == 2) {
 			showKept(w);
 		} else {
 			showSoft(w, false);
@@ -1461,7 +1691,7 @@ static void settleFrame(DuoWide* w) {
 				same += !((middle[y * width + x] ^ before[y * width + x]) & 0xFFFFFF);
 			}
 		}
-		w->menu = same > 40 * 60 / 2;
+		w->menu = same > 40 * 60 / 2 || covered;
 	}
 	if (w->menu && !black) {
 		w->plainFor = 0;
@@ -1877,6 +2107,39 @@ int wide_mode(DuoWide* w) {
 }
 
 #ifdef DUO_WIDE_TEST
+void wide_test_flat(int* o) {
+	for (int k = 0; k < 4; k++) {
+		o[k * 3] = s_wide->flat[k];
+		o[k * 3 + 1] = s_wide->flatX[k];
+		o[k * 3 + 2] = s_wide->flatY[k];
+	}
+	o[12] = s_wide->studied;
+}
+
+void wide_test_side(int k, int* out) {
+	DuoWide* w = s_wide;
+	for (int bg = 1; bg < 4; bg++) {
+		const struct Layer* l = &w->layer[bg];
+		int from = k < 2 ? w->minY : w->minX, to = k < 2 ? w->maxY : w->maxX;
+		int fixed = k == 0 ? w->minX : (k == 1 ? w->maxX - 1 : (k == 2 ? w->minY : w->maxY - 1));
+		for (int i = from + 4; i < to; i += 8) {
+			int px = k < 2 ? fixed : i, py = k < 2 ? i : fixed;
+			out[bg * 3 - 3 + tileKind(w, bg, layerX(l, px - w->camX), layerY(l, py - w->camY))]++;
+		}
+	}
+}
+
+void wide_test_room(int* o) {
+	DuoWide* w = s_wide;
+	int v[8] = {w->structAt, w->bounded, w->camX, w->minX, w->maxX, w->camY, w->minY, w->maxY};
+	memcpy(o, v, sizeof(v));
+	for (int b = 1; b < 4; b++) {
+		struct Layer* l = &w->layer[b];
+		int q[8] = {l->known, l->follows, l->x, l->y, l->offX, l->offY, l->maskX, l->maskY};
+		memcpy(o + b * 8, q, sizeof(q));
+	}
+}
+
 void wide_test_full(DuoWide* w, bool on) {
 	w->full = on;
 }
