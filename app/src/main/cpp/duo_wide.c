@@ -21,10 +21,13 @@
 #define ROOM_BLOCKS 0x20000  // 4 tilemap entries per block
 #define LINES 160
 #define BLOCK_BYTES 0xA000   // how much of that table the world map uses
+#define WIPE_LONG 45         // windows that stay longer than this aren't a wipe
+#define OPENING 14           // frames the curtain takes
 #define PLAIN_LONG 30        // after this many frames without surroundings, show the game bigger
 #define SOFT_W 30            // the blurred copy of the screen used where there's no scenery
 #define SOFT_H 20
-#define MAX_SITES 24
+#define MAX_SITES 40
+#define PLACED 1024          // sprite positions remembered (a few frames' worth)
 #define SPRITE_MARK 0xD5     // breakpoint number placed where the game checks a sprite's y
 #define REGS 44              // display registers 0x00-0x56
 #define SOLID 0x8000         // marks a drawn pixel in the row buffers
@@ -41,7 +44,7 @@ struct Layer {
 	int maskX, maskY;   // the artwork repeats every mask + 1 pixels
 };
 
-#define CHUNKS 48
+#define CHUNKS 128
 #define CHUNK_CELLS 256
 
 /** World map pieces (256x256 pixels) unpacked from the ROM, for the parts the console hasn't loaded. */
@@ -85,7 +88,8 @@ struct DuoWide {
 	bool scanned;
 	int siteCount;
 	void (*breakpoint)(struct ARMCore*, int);
-	struct Placed placed[256];
+	struct Placed placed[PLACED];
+	int objY[128];                // where each sprite really is, beyond the 8 bits the console keeps
 	unsigned placedNext;
 	struct World world;
 	struct mCore* (*openHelper)(void*);
@@ -106,6 +110,7 @@ struct DuoWide {
 		int kind;
 		uint16_t skip;
 		uint16_t compare;
+		uint8_t regX, regY, back; // for effects: where the position is, and how far the sprite starts before it
 	} sites[MAX_SITES];
 	int mode;         // decided at the top of each frame
 	int shownMode;
@@ -139,6 +144,9 @@ struct DuoWide {
 	uint32_t strangeFrom, strangeLast; // frame numbers
 	bool haveKept;
 	int keptMode;
+	int wipedFor;     // frames in a row with windows hiding part of a room
+	int sinceScene;   // frames since a room, the world map or a battle was on screen
+	int opening;      // frames left of the curtain that opens on the world map
 	bool menu;        // the game shows a menu over the kept scenery
 	int blackFor;
 	int plainFor;     // frames in a row with nothing known around the screen
@@ -1042,22 +1050,25 @@ static void affineLine(DuoWide* w, int bg, const int32_t a[4], int from, int to,
 	}
 }
 
-/**
- * The console keeps only 8 bits of a sprite's y, so with rows added above and below, one just past the top
- * looks the same as one near the bottom. True if the game meant the top.
- */
-static bool placedAbove(const DuoWide* w, int x, int y) {
+/** The last position the game gave a sprite now at x (9 bits) and y (8 bits), or NULL. */
+static const struct Placed* placedAt(const DuoWide* w, int x, int y) {
 	uint32_t now = w->gba->video.frameCounter;
-	for (unsigned i = 1; i <= 256; i++) {
-		const struct Placed* p = &w->placed[(w->placedNext - i) & 255];
+	for (unsigned i = 1; i <= PLACED; i++) {
+		const struct Placed* p = &w->placed[(w->placedNext - i) & (PLACED - 1)];
 		if (now - p->frame > 4) {
-			return false;
+			return NULL;
 		}
 		if ((p->x & 0x1FF) == x && (p->y & 0xFF) == y) {
-			return p->y < 0;
+			return p;
 		}
 	}
-	return false;
+	return NULL;
+}
+
+/** True if a sprite that looks like it's near the bottom was meant to be just past the top. */
+static bool placedAbove(const DuoWide* w, int x, int y) {
+	const struct Placed* p = placedAt(w, x, y);
+	return p && p->y < 0;
 }
 
 /**
@@ -1065,18 +1076,27 @@ static bool placedAbove(const DuoWide* w, int x, int y) {
  * of y. Finds the lines where that can happen, so they can be drawn here instead.
  */
 static void findGhosts(DuoWide* w) {
-	uint32_t now = w->gba->video.frameCounter;
+	static const uint8_t H[3][4] = {{8, 16, 32, 64}, {8, 8, 16, 32}, {16, 32, 32, 64}};
+	const uint16_t* oam = w->gba->video.oam.raw;
 	w->ghostsUntil = 0;
 	w->ghostsFrom = LINES;
-	for (int i = 0; i < 256; i++) {
-		const struct Placed* p = &w->placed[i];
-		if (now - p->frame > 4) {
+	for (int i = 0; i < 128; i++) {
+		uint16_t a = oam[i * 4];
+		uint16_t b = oam[i * 4 + 1];
+		int oy = a & 0xFF;
+		w->objY[i] = oy;
+		if ((a & 0x300) == 0x200 || a >> 14 == 3) {
 			continue;
 		}
-		if (p->y < -96 && p->y + 256 < w->ghostsFrom) {
-			w->ghostsFrom = p->y + 256;
-		} else if (p->y > 192 && p->y - 192 > w->ghostsUntil) {
-			w->ghostsUntil = p->y - 192;
+		const struct Placed* p = placedAt(w, b & 0x1FF, oy);
+		// Anything else keeps the game's own limits, which end at line 192.
+		oy = p ? p->y : (oy >= 192 ? oy - 256 : oy);
+		w->objY[i] = oy;
+		int h = H[a >> 14][b >> 14] << ((a & 0x300) == 0x300 ? 1 : 0);
+		if (oy < -96 && oy + 256 < w->ghostsFrom) {
+			w->ghostsFrom = oy + 256;
+		} else if (oy + h > 256 && oy + h - 256 > w->ghostsUntil) {
+			w->ghostsUntil = oy + h - 256;
 		}
 	}
 }
@@ -1108,7 +1128,9 @@ static void objLine(const DuoWide* w, int y, int from, int to, struct ObjPixel* 
 		int bh = affine && (a & 0x200) ? oh * 2 : oh;
 		int oy = a & 0xFF;
 		int ox = b & 0x1FF;
-		if (oy >= 160 + w->bottom || (oy > 128 && placedAbove(w, ox, oy))) {
+		if (w->mode == 1 || w->mode == 2) {
+			oy = w->objY[i];
+		} else if (oy >= 160 + w->bottom || (oy > 128 && placedAbove(w, ox, oy))) {
 			oy -= 256;
 		}
 		int row = y - oy;
@@ -1179,6 +1201,9 @@ static void objLine(const DuoWide* w, int y, int from, int to, struct ObjPixel* 
 static bool insideWindow(uint16_t range, int v, int limit) {
 	int start = range >> 8;
 	int end = range & 0xFF;
+	if (start == end || (start >= limit && end >= limit)) {
+		return false;
+	}
 	if (end > limit) {
 		end = limit;
 	}
@@ -1433,7 +1458,6 @@ static void startFrame(DuoWide* w) {
 			} else if (w->bounded) {
 				studyRoom(w);
 				aimView(w);
-				findGhosts(w);
 			} else {
 				setMargins(w, w->side, w->tall);
 			}
@@ -1447,7 +1471,9 @@ static void startFrame(DuoWide* w) {
 	if (w->mode != 1 && (w->mode || !w->haveKept || w->keptMode != 1 || w->plainFor > 1)) {
 		setMargins(w, w->side, w->tall);
 	}
-	if (w->mode != 1 || !w->bounded) {
+	if (w->mode == 1 || w->mode == 2) {
+		findGhosts(w);
+	} else {
 		w->ghostsUntil = 0;
 		w->ghostsFrom = LINES;
 	}
@@ -1744,6 +1770,88 @@ static bool menuCovers(DuoWide* w) {
 	return filled * 100 >= 40 * 60 * 88;
 }
 
+/** Row of the real screen for a row of the picture, stretched so both start and end together. */
+static int stretchedRow(const DuoWide* w, int y) {
+	return (y + w->top) * LINES / (LINES + 2 * w->tall);
+}
+
+/** Whether a wipe leaves the room visible here. The game uses the first window for it, the second for text boxes. */
+static bool wipeShows(const DuoWide* w, int x, int y) {
+	uint16_t dispcnt = io(w, 0);
+	if (!(dispcnt & 0x6000)) {
+		return true;
+	}
+	bool in = (dispcnt & 0x2000) && insideWindow(io(w, 0x40), x, 240) && insideWindow(io(w, 0x44), y, 228);
+	return ((in ? io(w, 0x48) : io(w, 0x4A)) & 0x0E) != 0;
+}
+
+/** True while windows hide part of the room, which is how the game wipes it away before and after a battle. */
+static bool roomWiped(DuoWide* w) {
+	for (int y = 0; y < LINES; y += 4) {
+		w->regs = w->lineRegs[y];
+		for (int x = 4; x < 240; x += 8) {
+			if (!wipeShows(w, x, y)) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+/** Draws a wipe of the room over the whole picture, instead of just the console's part of it. */
+static void showWipe(DuoWide* w) {
+	int width = 240 + 2 * w->side;
+	uint32_t real[240];
+	uint16_t boxes[240];
+	const int32_t none[4][4] = {{0}};
+	for (int y = -w->top; y < LINES + w->bottom; y++) {
+		uint32_t* row = &w->out[(y + w->top) * width];
+		bool inside = y >= 0 && y < LINES;
+		w->regs = w->lineRegs[inside ? y : (y < 0 ? 0 : LINES - 1)];
+		memset(boxes, 0, sizeof(boxes));
+		if (inside && (io(w, 0) & 0x100)) {
+			memcpy(real, row + w->left, sizeof(real));
+			textLine(w, 0, y, 0, 240, boxes);
+		}
+		drawRow(w, y, y, -w->left, 240 + w->right, none, 0x3F);
+		int sy = stretchedRow(w, y);
+		w->regs = w->lineRegs[sy];
+		for (int i = 0; i < width; i++) {
+			int x = i - w->left;
+			if (x >= 0 && x < 240 && (boxes[x] & SOLID)) {
+				row[i] = real[x];
+			} else if (!wipeShows(w, i * 240 / width, sy)) {
+				row[i] = 0xFF000000;
+			}
+		}
+	}
+}
+
+/** How many lines at the top (or bottom) of the real screen are black. */
+static int blackLines(const DuoWide* w, bool bottom) {
+	int width = 240 + 2 * w->side;
+	for (int n = 0; n < LINES; n++) {
+		const uint32_t* row = &w->out[((bottom ? LINES - 1 - n : n) + w->top) * width + w->left];
+		for (int x = 0; x < 240; x++) {
+			if (row[x] & 0xFFFFFF) {
+				return n;
+			}
+		}
+	}
+	return LINES;
+}
+
+/** Leaves only the part of the picture between two curtains, `shut` of 80 lines closed on either side. */
+static void showCurtain(DuoWide* w, int shut) {
+	int width = 240 + 2 * w->side;
+	for (int y = -w->top; y < LINES + w->bottom; y++) {
+		int at = stretchedRow(w, y);
+		if (at < shut || at >= LINES - shut) {
+			memset(&w->out[(y + w->top) * width], 0, (size_t) width * sizeof(uint32_t));
+		}
+	}
+}
+
 /** The last step of a frame: keeps good scenery, and fills in where there's none. */
 static void settleFrame(DuoWide* w) {
 	int width = 240 + 2 * w->side;
@@ -1759,8 +1867,14 @@ static void settleFrame(DuoWide* w) {
 	}
 	bool black = uniform && !(middle[0] & 0xFFFFFF);
 	bool covered = !uniform && menuCovers(w);
+	w->sinceScene = w->mode && !black ? 0 : w->sinceScene + (w->sinceScene < 1000);
 	if (black) {
 		w->roomKey[1] = -1; // a new room may follow
+		if (w->mode) {
+			w->haveKept = false; // nothing here worth keeping
+			w->menu = false;
+			return;
+		}
 	}
 	if (w->mode == 3) {
 		w->haveKept = false;
@@ -1770,7 +1884,12 @@ static void settleFrame(DuoWide* w) {
 	}
 	if (w->mode == 1) {
 		w->plainFor = black ? w->plainFor : 0;
-		if (!covered) {
+		w->opening = 0;
+		bool wiped = !black && roomWiped(w);
+		w->wipedFor = wiped ? w->wipedFor + 1 : 0;
+		if (wiped && w->wipedFor < WIPE_LONG) {
+			showWipe(w);
+		} else if (!covered) {
 			memcpy(w->kept, w->out, (size_t) (width * (LINES + 2 * w->tall)) * sizeof(uint32_t));
 			w->haveKept = true;
 			w->keptMode = 1;
@@ -1798,6 +1917,13 @@ static void settleFrame(DuoWide* w) {
 		} else {
 			showSoft(w, false);
 		}
+		if (w->opening > OPENING) {
+			w->opening = OPENING;
+		}
+		if (w->opening > 0) {
+			w->opening--;
+			showCurtain(w, w->opening * (LINES / 2) / OPENING);
+		}
 		return;
 	}
 	w->blackFor = black ? w->blackFor + 1 : 0;
@@ -1816,11 +1942,31 @@ static void settleFrame(DuoWide* w) {
 		}
 		w->menu = same > 40 * 60 / 2 || covered;
 	}
+	int shut = black ? 0 : blackLines(w, false);
+	int shutBelow = shut ? blackLines(w, true) : 0;
+	bool curtain = shut && abs(shut - shutBelow) <= 3;
 	if (w->menu && !black) {
 		w->plainFor = 0;
-		showKept(w);
+		if (curtain) {
+			// The game draws its curtain only on its own screen: close one over the whole picture instead.
+			memcpy(w->out, w->kept, (size_t) (width * (LINES + 2 * w->tall)) * sizeof(uint32_t));
+			showCurtain(w, shut);
+		} else {
+			showKept(w);
+		}
 		return;
 	}
+	if (curtain && w->sinceScene < 120) {
+		w->opening = OPENING + 6;
+	} else if (w->opening && !black) {
+		w->opening--; // fully open there, but the surroundings should follow in a moment
+	}
+	if (w->opening > OPENING) {
+		// It's opening on a place whose surroundings aren't known yet: open once they are.
+		memset(w->out, 0, (size_t) (width * (LINES + 2 * w->tall)) * sizeof(uint32_t));
+		return;
+	}
+	w->opening = 0;
 	if (w->plainFor < PLAIN_LONG) {
 		w->plainFor++;
 	}
@@ -1859,14 +2005,14 @@ static void drawLine(struct GBAVideoRenderer* renderer, int y) {
 		// Battle layers swap jobs from one frame to the next, so wait until the whole frame is known.
 	} else if (!w->mode) {
 		blackRow(w, y);
-	} else if (w->full || (w->mode == 1 && (y < w->ghostsUntil || y >= w->ghostsFrom))) {
+	} else if (w->full || (y < w->ghostsUntil || y >= w->ghostsFrom)) {
 		drawRow(w, y, y, -w->left, 240 + w->right, lines, -1);
 	} else {
 		drawRow(w, y, y, -w->left, 0, lines, -1);
 		drawRow(w, y, y, 240, 240 + w->right, lines, -1);
 	}
 	uint32_t* middle = &w->out[(y + w->top) * (240 + 2 * w->side) + w->left];
-	if (!w->mode || (!w->full && !(w->mode == 1 && (y < w->ghostsUntil || y >= w->ghostsFrom)))) {
+	if (!w->mode || (!w->full && !(y < w->ghostsUntil || y >= w->ghostsFrom))) {
 		memcpy(middle, &sw->outputBuffer[sw->outputBufferStride * y], 240 * sizeof(uint32_t));
 	}
 	if (y == LINES - 1) {
@@ -2024,6 +2170,50 @@ static void patch32(struct GBA* gba, uint32_t off, uint32_t value) {
 	GBAPatch32(gba->cpu, 0x08000000 + off, (int32_t) value, &old);
 }
 
+static void remember(DuoWide* w, int x, int y) {
+	struct Placed* p = &w->placed[w->placedNext++ & (PLACED - 1)];
+	p->x = (int16_t) x;
+	p->y = (int16_t) y;
+	p->frame = w->gba->video.frameCounter;
+}
+
+/** Stands in for one instruction in the routines that draw effects (ropes, fire, vines) and single big sprites. */
+static void placeOther(DuoWide* w, struct ARMCore* cpu, int i) {
+	int32_t* r = cpu->gprs;
+	switch (w->sites[i].kind) {
+	case 6: { // effects: "cmp y, bottom limit", with a skip on "greater than" next
+		int x = r[w->sites[i].regX] >> 16;
+		int y = r[w->sites[i].regY] >> 16;
+		bool hidden = y >= 192 + w->bottom || y <= -w->top - 32;
+		cpu->cpsr.n = !hidden;
+		cpu->cpsr.v = 0;
+		cpu->cpsr.z = 0;
+		cpu->cpsr.c = hidden;
+		if (!hidden) {
+			remember(w, x - w->sites[i].back, y - w->sites[i].back);
+		}
+		break;
+	}
+	case 7: // single sprites: "lsls r3, r3, #24", which cuts y to 8 bits; x is packed in r2 already
+		remember(w, (r[2] >> 16) & 0x1FF, r[3]);
+		r[3] = (int32_t) ((uint32_t) r[3] << 24);
+		break;
+	case 8: // their shadows: "adds r3, #2", with x in the sprite's record
+		r[3] += 2;
+		remember(w, cpu->memory.load16(cpu, r[0] + 6, NULL) & 0x1FF, r[3]);
+		break;
+	case 9: { // their limits: "cmp y + 32, #240", with a skip unless "lower or same"
+		int y = r[3] - 32;
+		bool hidden = y < -32 - w->top || y > 208 + w->bottom;
+		cpu->cpsr.c = hidden;
+		cpu->cpsr.z = 0;
+		cpu->cpsr.n = !hidden;
+		cpu->cpsr.v = 0;
+		break;
+	}
+	}
+}
+
 /**
  * Stands in for the game's "y > 159: skip this sprite", whose branch comes next. Checks against the bigger
  * picture on all sides, and remembers the position.
@@ -2039,6 +2229,10 @@ static void placeSprite(struct ARMCore* cpu, int immediate) {
 	uint32_t at = (cpu->gprs[ARM_PC] - 4) & 0x1FFFFFF;
 	for (int i = 0; i < w->siteCount; i++) {
 		int x, y;
+		if (w->sites[i].kind >= 6 && w->sites[i].off == at) {
+			placeOther(w, cpu, i);
+			return;
+		}
 		if (w->sites[i].kind == 3 && w->sites[i].off + 4 == at) {
 			x = cpu->gprs[(rom16(w->gba, at - 4) >> 8) & 7];
 			y = cpu->gprs[(w->sites[i].compare >> 8) & 7];
@@ -2064,12 +2258,62 @@ static void placeSprite(struct ARMCore* cpu, int immediate) {
 		cpu->cpsr.z = 0;
 		cpu->cpsr.c = hidden;
 		if (!hidden) {
-			struct Placed* p = &w->placed[w->placedNext++ & 255];
-			p->x = (int16_t) x;
-			p->y = (int16_t) y;
-			p->frame = w->gba->video.frameCounter;
+			remember(w, x, y);
 		}
 		return;
+	}
+}
+
+/** The number a Thumb "ldr r, [pc, #n]" at off loads. */
+static uint32_t literal(struct GBA* gba, uint32_t off) {
+	uint16_t op = rom16(gba, off);
+	return (op & 0xF800) == 0x4800 ? rom32(gba, ((off + 4) & ~3u) + (op & 0xFF) * 4) : 0;
+}
+
+/** Fills in how an effect routine holds its position: "adds t, x, limit" before, "subs x, #back" after. */
+static int findEffect(DuoWide* w, uint32_t off) {
+	struct GBA* gba = w->gba;
+	int regX = -1;
+	int back = -1;
+	for (uint32_t at = off - 12; at > off - 40 && regX < 0; at -= 2) {
+		uint16_t op = rom16(gba, at);
+		if ((op & 0xFE00) == 0x1800 && (literal(gba, at + 2) == 0x012FFFFE || literal(gba, at + 4) == 0x012FFFFE)) {
+			regX = (op >> 3) & 7;
+		}
+	}
+	for (uint32_t at = off + 4; at < off + 28 && back < 0; at += 2) {
+		uint16_t op = rom16(gba, at);
+		if ((op & 0xF800) == 0x3800 && (op & 0xFF) <= 32) {
+			back = op & 0xFF;
+		}
+	}
+	if (regX < 0 || back < 0) {
+		return 0;
+	}
+	w->sites[w->siteCount].regX = (uint8_t) regX;
+	w->sites[w->siteCount].regY = rom16(gba, off) & 7;
+	w->sites[w->siteCount].back = (uint8_t) back;
+	return 6;
+}
+
+/** The places in the single sprite routine that starts at off where its height is checked and cut short. */
+static void findSingles(DuoWide* w, uint32_t off) {
+	struct GBA* gba = w->gba;
+	for (uint32_t at = off; at < off + 0x200 && w->siteCount < MAX_SITES; at += 2) {
+		uint16_t op = rom16(gba, at);
+		int kind = 0;
+		if (op == 0x2BF0 && at < off + 0x20) {
+			kind = 9;
+		} else if (op == 0x061B && rom16(gba, at + 2) == 0x0E1B && rom16(gba, at + 4) == 0x431A) {
+			kind = 7;
+		} else if (op == 0x3302 && rom16(gba, at + 2) == 0x7103) {
+			kind = 8;
+		}
+		if (kind) {
+			w->sites[w->siteCount].off = at;
+			w->sites[w->siteCount].kind = kind;
+			w->sites[w->siteCount++].skip = op;
+		}
 	}
 }
 
@@ -2101,11 +2345,19 @@ static void patchSpriteChecks(DuoWide* w, int side, int tall) {
 					&& (rom16(gba, off + 4) & 0xFFC0) == 0x0040 && (rom16(gba, off + 6) & 0xFFC0) == 0x4280) {
 				kind = 4; // Single sprites: x + 32 must be at most 304, then y + 32 at most 240
 			}
+			if (!kind && (op & 0xFFC0) == 0x4280 && (rom16(gba, off + 2) & 0xFF00) == 0xDC00
+					&& (rom16(gba, off - 2) & 0xF800) == 0x4800 && (rom16(gba, off - 4) & 0xFF00) == 0xDD00
+					&& literal(gba, off - 2) == 0x00DFFFFF && literal(gba, off - 8) == 0xFFE00000) {
+				kind = findEffect(w, off);
+			}
 			if (kind) {
 				w->sites[w->siteCount].off = off;
 				w->sites[w->siteCount].kind = kind;
 				w->sites[w->siteCount].compare = rom16(gba, off + 4);
-				w->sites[w->siteCount++].skip = rom16(gba, kind == 5 ? off : off + 2);
+				w->sites[w->siteCount++].skip = rom16(gba, kind >= 5 ? off : off + 2);
+				if (kind == 4) {
+					findSingles(w, off);
+				}
 			}
 		}
 	}
@@ -2117,7 +2369,7 @@ static void patchSpriteChecks(DuoWide* w, int side, int tall) {
 			// Both checks happen in placeSprite, which also notes the full position.
 			patch16(gba, off + 2, side ? 0x46C0 : w->sites[i].skip); // nop, or the original branch
 			patch16(gba, off + 4, side ? 0xBE00 | SPRITE_MARK : w->sites[i].compare);
-		} else if (w->sites[i].kind == 5) {
+		} else if (w->sites[i].kind >= 5) {
 			patch16(gba, off, side ? 0xBE00 | SPRITE_MARK : w->sites[i].skip);
 		}
 	}
@@ -2140,14 +2392,6 @@ static void aimSprites(DuoWide* w) {
 		case 4:
 			patch16(gba, off, (uint16_t) ((rom16(gba, off) & 0xFF00) | (152 + (w->left + w->right) / 2)));
 			patch16(gba, off + 2, (uint16_t) ((rom16(gba, off + 2) & 0xFF00) | (32 + w->left)));
-			if ((rom16(gba, off + 14) & 0xF800) == 0x3000 && (rom16(gba, off + 16) & 0xF800) == 0x2800) {
-				// Eight bits hold at most 255, so share the room between both ends.
-				int lowest = 159 + w->bottom > 223 ? 223 : 159 + w->bottom;
-				int above = 32 + w->top > 255 - lowest ? 255 - lowest : 32 + w->top;
-				int limit = above + 208 + w->bottom > 255 ? 255 : above + 208 + w->bottom;
-				patch16(gba, off + 14, (uint16_t) ((rom16(gba, off + 14) & 0xFF00) | above));
-				patch16(gba, off + 16, (uint16_t) ((rom16(gba, off + 16) & 0xFF00) | limit));
-			}
 			break;
 		}
 	}
@@ -2237,6 +2481,9 @@ void wide_forget(DuoWide* w) {
 	w->haveKept = false;
 	w->menu = false;
 	w->plainFor = PLAIN_LONG;
+	w->opening = 0;
+	w->sinceScene = 1000;
+	w->wipedFor = 0;
 }
 
 const uint32_t* wide_frame(DuoWide* w) {
@@ -2252,6 +2499,55 @@ int wide_mode(DuoWide* w) {
 }
 
 #ifdef DUO_WIDE_TEST
+void wide_test_objs(int* o) {
+	memcpy(o, s_wide->objY, sizeof(s_wide->objY));
+}
+
+void wide_test_settle(int* o) {
+	DuoWide* w = s_wide;
+	int v[8] = {w->mode, w->opening, w->haveKept, w->keptMode, w->menu, w->plainFor, w->blackFor, w->sinceScene};
+	memcpy(o, v, sizeof(v));
+}
+
+void wide_test_regs(int y, uint16_t* o) {
+	memcpy(o, s_wide->lineRegs[y], sizeof(s_wide->lineRegs[y]));
+}
+
+void wide_test_lines(int bg, int from, int to, int* o) {
+	for (int y = from; y < to; y++, o += 4) {
+		if (y >= 0 && y < 160) {
+			memcpy(o, s_wide->lineAff[y][bg], 16);
+		} else {
+			mapLine(s_wide, y, bg, (int32_t*) o);
+		}
+	}
+}
+
+// sprites on screen whose place the game didn't tell us: index, x, y, attribute 2
+int wide_test_unplaced(int* o) {
+	DuoWide* w = s_wide;
+	const uint16_t* oam = w->gba->video.oam.raw;
+	int n = 0;
+	for (int i = 0; i < 128; i++) {
+		uint16_t a = oam[i * 4], b = oam[i * 4 + 1], c = oam[i * 4 + 2];
+		if ((a == 0xC0 && b == 0xC0 && c == 0xC0) || (a & 0x300) == 0x200) {
+			continue;
+		}
+		bool found = false;
+		for (int k = 0; k < PLACED; k++) {
+			const struct Placed* p = &w->placed[k];
+			found |= (uint32_t) w->gba->video.frameCounter - p->frame <= 4 && (p->x & 0x1FF) == (b & 0x1FF) && (p->y & 0xFF) == (a & 0xFF);
+		}
+		if (!found) {
+			o[n * 4] = i;
+			o[n * 4 + 1] = b & 0x1FF;
+			o[n * 4 + 2] = a & 0xFF;
+			o[n++ * 4 + 3] = c;
+		}
+	}
+	return n;
+}
+
 void wide_test_margins(int* o) {
 	o[0] = s_wide->left;
 	o[1] = s_wide->top;

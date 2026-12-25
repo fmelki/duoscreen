@@ -6,9 +6,8 @@ package com.fmelki.duoscreen;
  */
 final class WorldMap {
     static final int SIZE = 1024;           // the whole-world picture; one pixel covers 8x8 map pixels
-    static final int VIEW_W = 360;          // the close-up picture
+    static final int VIEW_W = 360;          // the detailed picture
     static final int VIEW_H = 270;
-    static final int VIEW_STEP = 2;
     /** The part of the world picture the seas and continents fill. Side areas are stored outside it. */
     static final int LEFT = 280;
     static final int TOP = 112;
@@ -69,10 +68,14 @@ final class WorldMap {
         /** The whole world has been drawn. The array is not touched again. */
         void drawn(int[] world);
 
-        /** A close-up with its top left corner at (x, y) in map pixels. The array is not touched again. */
-        void closeUp(int x, int y, int[] view);
+        /**
+         * A detailed picture with its top left corner at (x, y) in map pixels, `step` of them to each of its own.
+         * The array is not touched again.
+         */
+        void closeUp(int x, int y, int step, int[] view);
 
-        boolean wantsCloseUp();
+        /** The middle and step of the detailed picture the panel needs now, or null. */
+        int[] wantedDetail();
     }
 
     private final Host host;
@@ -85,8 +88,10 @@ final class WorldMap {
     private boolean outside;
     private int x;
     private int y;
-    private int viewX = -1;
-    private int viewY = -1;
+    private int viewStep;                   // of the last detailed picture; 0 = draw a new one
+    private int viewX;
+    private int viewY;
+    private volatile int[] tidied;
 
     WorldMap(Host host) {
         this.host = host;
@@ -109,7 +114,7 @@ final class WorldMap {
             drawSome();
         } else if (outside && area != worldArea) {
             outside = false; // walked into a town or dungeon; battles and menus keep the area
-            viewX = -1;
+            viewStep = 0;
             host.moved(false, x, y);
         }
     }
@@ -124,6 +129,7 @@ final class WorldMap {
             int[] done = world; // finished: a new map gets a new array
             Thread finish = new Thread(() -> {
                 tidyEdges(done);
+                tidied = done;
                 host.drawn(done);
             }, "duoscreen-map");
             finish.setPriority(Thread.MIN_PRIORITY);
@@ -136,15 +142,40 @@ final class WorldMap {
             hash = state[2];
             world = new int[SIZE * SIZE];
             row = 0;
+            tidied = null;
+            viewStep = 0;
         }
-        if (host.wantsCloseUp() && (viewX < 0 || Math.abs(x - viewX) + Math.abs(y - viewY) >= VIEW_STEP)) {
-            int[] view = new int[VIEW_W * VIEW_H];
-            int left = x - VIEW_W * VIEW_STEP / 2;
-            int top = y - VIEW_H * VIEW_STEP / 2;
-            if (Emulator.nativeWorldView(left, top, VIEW_STEP, VIEW_W, VIEW_H, view)) {
-                viewX = x;
-                viewY = y;
-                host.closeUp(left, top, view);
+        int[] want = host.wantedDetail();
+        if (want == null) {
+            return;
+        }
+        int slack = want[2] * VIEW_W / 12;
+        if (viewStep == want[2] && Math.abs(want[0] - viewX) < slack && Math.abs(want[1] - viewY) < slack) {
+            return; // the last one still covers what's on the panel
+        }
+        int[] view = new int[VIEW_W * VIEW_H];
+        int left = want[0] - VIEW_W * want[2] / 2;
+        int top = want[1] - VIEW_H * want[2] / 2;
+        if (Emulator.nativeWorldView(left, top, want[2], VIEW_W, VIEW_H, view)) {
+            viewStep = want[2];
+            viewX = want[0];
+            viewY = want[1];
+            hideOutside(view, left, top, want[2]);
+            host.closeUp(left, top, want[2], view);
+        }
+    }
+
+    /** Leaves out whatever the tidied picture of the whole world shows as being beyond its edge. */
+    private void hideOutside(int[] view, int left, int top, int step) {
+        int[] whole = tidied;
+        if (whole == null) {
+            return;
+        }
+        for (int i = 0; i < view.length; i++) {
+            int wx = ((left + i % VIEW_W * step) >> 3) & (SIZE - 1);
+            int wy = ((top + i / VIEW_W * step) >> 3) & (SIZE - 1);
+            if (whole[wy * SIZE + wx] == OUTSIDE_COLOR) {
+                view[i] = 0;
             }
         }
     }
@@ -190,6 +221,6 @@ final class WorldMap {
 
     /** Draw the close-up again next time, for a panel that has just appeared or switched to it. */
     void refresh() {
-        viewX = -1;
+        viewStep = 0;
     }
 }

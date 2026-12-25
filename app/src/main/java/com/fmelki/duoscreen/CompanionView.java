@@ -52,6 +52,7 @@ final class CompanionView extends View {
     static final int A_NO_SLOWDOWN = 38;
     static final int A_NAMES = 40;          // show all place names, or only visited ones
     private static final int T_ZOOM = 31;   // map close-up on or off, handled here
+    private static final int T_FIND = 32;   // map back to the party, handled here
     static final int A_SIZE = 39;           // arg: index into Settings.VIEWS
     static final int NO_BUTTON = Integer.MIN_VALUE;
     private static final int T_PAGE = 30;   // tab press, handled here
@@ -157,11 +158,24 @@ final class CompanionView extends View {
     private Bitmap closeUp;
     private int closeX;
     private int closeY;
+    private int closeStep = 1;
+    private final MapCamera camera = new MapCamera();
+    private final android.graphics.RectF mapArea = new android.graphics.RectF();
+    private volatile int[] wantedDetail;
+    // Fingers on the map
+    private boolean onMap;
+    private boolean mapMoved;
+    private int fingers;
+    private float fingerX;
+    private float fingerY;
+    private float fingerSpread;
+    private float tapX;
+    private float tapY;
+    private long tapTime;
     private boolean outside;
     private int mapX;
     private int mapY;
     private float heading = -90;            // degrees, 0 = right
-    private volatile boolean zoomed;
     private boolean allNames = true;
     private WorldMap.Place[] places = new WorldMap.Place[0];
     private java.util.Set<Integer> visited = new java.util.HashSet<>();
@@ -214,6 +228,7 @@ final class CompanionView extends View {
         mapY = y;
         if (isOutside != outside) {
             outside = isOutside;
+            camera.follow = true;
             // Bring the map up when stepping outside, and go back when walking into a town. During a battle,
             // change what the battle returns to instead.
             int current = battleShown ? pageBeforeBattle : page;
@@ -240,10 +255,11 @@ final class CompanionView extends View {
         invalidate();
     }
 
-    void setCloseUp(Bitmap image, int x, int y) {
+    void setCloseUp(Bitmap image, int x, int y, int step) {
         closeUp = image;
         closeX = x;
         closeY = y;
+        closeStep = step;
         invalidate();
     }
 
@@ -254,9 +270,9 @@ final class CompanionView extends View {
         invalidate();
     }
 
-    /** True while the close-up is showing (or has to, because the party is somewhere off the main map). */
-    boolean wantsCloseUp() {
-        return page == PAGE_MAP && (zoomed || !onMainMap());
+    /** The detailed picture needed for what the map page shows (see MapCamera.detail), or null. Any thread. */
+    int[] wantedDetail() {
+        return page == PAGE_MAP ? wantedDetail : null;
     }
 
     private boolean onMainMap() {
@@ -282,7 +298,8 @@ final class CompanionView extends View {
     /** The open page and the one to return to after a battle, for carrying over to a new panel. */
     int[] pages() {
         return new int[] {page, battleShown ? 1 : 0, pageBeforeBattle, (int) scrollY, (int) scrollBeforeBattle,
-            pageBeforeMap, outside ? 1 : 0, zoomed ? 1 : 0, mapX, mapY};
+            pageBeforeMap, outside ? 1 : 0, camera.follow ? 1 : 0, mapX, mapY,
+            Float.floatToIntBits(camera.scale), Math.round(camera.x), Math.round(camera.y)};
     }
 
     void restorePages(int[] p) {
@@ -293,9 +310,12 @@ final class CompanionView extends View {
         scrollBeforeBattle = p[4];
         pageBeforeMap = p[5];
         outside = p[6] != 0;
-        zoomed = p[7] != 0;
+        camera.follow = p[7] != 0;
         mapX = p[8];
         mapY = p[9];
+        camera.scale = Float.intBitsToFloat(p[10]);
+        camera.x = p[11];
+        camera.y = p[12];
         invalidate();
     }
 
@@ -750,63 +770,69 @@ final class CompanionView extends View {
 
     private void drawMap(Canvas c, float w, float h, float pad) {
         float bh = 42 * dp;
-        boolean close = zoomed || !onMainMap();
+        float quickTop = h - pad - 46 * dp;
+        mapArea.set(pad, pad + bh + 8 * dp, w - pad, quickTop - 8 * dp);
+        android.graphics.RectF area = mapArea;
+        boolean main = onMainMap();
+        // Places like the far north are kept beside the main map: while there, all of it can be looked at.
+        camera.setBounds(area.width(), area.height(),
+                main ? WorldMap.LEFT * 8 : 0, main ? WorldMap.TOP * 8 : 0,
+                main ? WorldMap.RIGHT * 8 : 8192, main ? WorldMap.BOTTOM * 8 : 8192);
+        if (!main && camera.follow && camera.whole()) {
+            camera.showParty(mapX, mapY);
+        }
+        camera.party(mapX, mapY);
+        wantedDetail = camera.detail();
+        boolean whole = camera.whole();
         List<Btn> bar = row(new Btn(T_PAGE, PAGE_MAIN, "Back", null, 0),
                 new Btn(T_PAGE, PAGE_PSYNERGY, "Psynergy", null, 0),
-                new Btn(T_ZOOM, 0, close ? "Whole world" : "Close-up", null, 0));
+                new Btn(T_ZOOM, 0, whole ? "Close-up" : "Whole world", null, 0));
         if (places.length > 0) {
             bar.add(new Btn(A_NAMES, 0, allNames ? "Names: all" : "Names: visited", null, allNames ? 1 : 0));
         }
         layoutRow(bar, pad, w - pad, pad, bh);
-        float quickTop = h - pad - 46 * dp;
         layoutRow(quickRow(), pad, w - pad, quickTop, 46 * dp);
 
-        android.graphics.RectF area = new android.graphics.RectF(pad, pad + bh + 8 * dp, w - pad, quickTop - 8 * dp);
         fill.setColor(WorldMap.OUTSIDE_COLOR);
         c.drawRoundRect(area, 10 * dp, 10 * dp, fill);
-        Bitmap image = close ? closeUp : worldImage;
-        if (image == null) {
+        if (worldImage == null && closeUp == null) {
             centerText(c, outside ? "Drawing the map…" : "Step out onto the world map to see it here",
                     w / 2, area.centerY(), 14, TEXT_2);
             return;
         }
-        // Map pixels (0-8191) shown at the area's top left, and how big one of them is on the panel.
-        float left;
-        float top;
-        float scale;
-        if (close) {
-            float vw = WorldMap.VIEW_W * WorldMap.VIEW_STEP;
-            float vh = WorldMap.VIEW_H * WorldMap.VIEW_STEP;
-            scale = Math.max(area.width() / vw, area.height() / vh);
-            left = closeX + (vw - area.width() / scale) / 2;
-            top = closeY + (vh - area.height() / scale) / 2;
-        } else {
-            float vw = (WorldMap.RIGHT - WorldMap.LEFT) * 8f;
-            float vh = (WorldMap.BOTTOM - WorldMap.TOP) * 8f;
-            scale = Math.min(area.width() / vw, area.height() / vh);
-            left = WorldMap.LEFT * 8 - (area.width() / scale - vw) / 2;
-            top = WorldMap.TOP * 8 - (area.height() / scale - vh) / 2;
-        }
+        float scale = camera.shownScale();
+        // Where map position 0, 0 would be on the panel
+        float ox = area.left + camera.toPanelX(0);
+        float oy = area.top + camera.toPanelY(0);
         c.save();
         c.clipRect(area);
-        float ox = area.left - left * scale;
-        float oy = area.top - top * scale;
-        if (close) {
-            float s = WorldMap.VIEW_STEP * scale;
-            tmp.set(ox + closeX * scale, oy + closeY * scale,
-                    ox + closeX * scale + image.getWidth() * s, oy + closeY * scale + image.getHeight() * s);
-            c.drawBitmap(image, null, tmp, smooth);
-        } else {
-            android.graphics.Rect src = new android.graphics.Rect(WorldMap.LEFT, WorldMap.TOP, WorldMap.RIGHT, WorldMap.BOTTOM);
-            tmp.set(ox + WorldMap.LEFT * 8 * scale, oy + WorldMap.TOP * 8 * scale,
+        if (main) {
+            c.clipRect(ox + WorldMap.LEFT * 8 * scale, oy + WorldMap.TOP * 8 * scale,
                     ox + WorldMap.RIGHT * 8 * scale, oy + WorldMap.BOTTOM * 8 * scale);
-            c.drawBitmap(image, src, tmp, smooth);
+        }
+        if (worldImage != null) {
+            float size = WorldMap.SIZE * 8 * scale;
+            tmp.set(ox, oy, ox + size, oy + size);
+            c.drawBitmap(worldImage, null, tmp, smooth);
+        }
+        if (closeUp != null && wantedDetail != null) {
+            float s = closeStep * scale;
+            float x = ox + closeX * scale;
+            float y = oy + closeY * scale;
+            tmp.set(x, y, x + closeUp.getWidth() * s, y + closeUp.getHeight() * s);
+            c.drawBitmap(closeUp, null, tmp, smooth);
         }
         float px = ox + mapX * scale;
         float py = oy + mapY * scale;
-        drawPlaces(c, area, ox, oy, scale, close, px, py);
+        boolean near = scale >= camera.closeScale() * 0.5f;
+        drawPlaces(c, area, ox, oy, scale, near, px, py);
         drawParty(c, px, py);
         c.restore();
+        if (!camera.follow) {
+            Btn find = new Btn(T_FIND, 0, "Find me", null, 1);
+            find.rect.set(area.right - 104 * dp, area.bottom - 48 * dp, area.right - 8 * dp, area.bottom - 8 * dp);
+            buttons.add(find);
+        }
     }
 
     private void drawPlaces(Canvas c, android.graphics.RectF area, float ox, float oy, float scale, boolean close,
@@ -1316,10 +1342,78 @@ final class CompanionView extends View {
 
     // ---------------------------------------------------------------- touch
 
+    /** Dragging, pinching and double-tapping the map. True if the touch belongs to the map. */
+    private boolean mapTouch(MotionEvent e) {
+        int action = e.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            onMap = page == PAGE_MAP && (worldImage != null || closeUp != null)
+                    && mapArea.contains(e.getX(), e.getY()) && hit(e.getX(), e.getY()) == null;
+            mapMoved = false;
+            fingers = 0;
+        }
+        if (!onMap) {
+            return false;
+        }
+        if (page != PAGE_MAP || action == MotionEvent.ACTION_CANCEL) {
+            onMap = false; // walked into a town or a battle meanwhile
+            return true;
+        }
+        // The middle of all fingers, and how far they are from it. A finger being lifted no longer counts.
+        int lifted = action == MotionEvent.ACTION_POINTER_UP ? e.getActionIndex() : -1;
+        int n = e.getPointerCount() - (lifted >= 0 ? 1 : 0);
+        float mx = 0;
+        float my = 0;
+        for (int i = 0; i < e.getPointerCount(); i++) {
+            if (i != lifted) {
+                mx += e.getX(i) / n;
+                my += e.getY(i) / n;
+            }
+        }
+        float spread = 0;
+        for (int i = 0; i < e.getPointerCount(); i++) {
+            if (i != lifted) {
+                spread += (float) Math.hypot(e.getX(i) - mx, e.getY(i) - my) / n;
+            }
+        }
+        if (action == MotionEvent.ACTION_UP) {
+            if (!mapMoved) {
+                boolean twice = e.getEventTime() - tapTime < 350 && Math.hypot(mx - tapX, my - tapY) < 40 * dp;
+                tapTime = twice ? 0 : e.getEventTime();
+                tapX = mx;
+                tapY = my;
+                if (twice) {
+                    camera.toggleAt(mx - mapArea.left, my - mapArea.top);
+                    invalidate();
+                }
+            }
+            onMap = false;
+            return true;
+        }
+        if (n != fingers || action != MotionEvent.ACTION_MOVE) {
+            fingers = n; // a finger was added or lifted: carry on from here
+            mapMoved |= n > 1;
+        } else {
+            if (!mapMoved && Math.hypot(mx - fingerX, my - fingerY) < 8 * dp) {
+                return true;
+            }
+            mapMoved = true;
+            float grown = n > 1 && fingerSpread > 8 * dp && spread > 8 * dp ? spread / fingerSpread : 1;
+            camera.gesture(fingerX - mapArea.left, fingerY - mapArea.top, mx - mapArea.left, my - mapArea.top, grown);
+            invalidate();
+        }
+        fingerX = mx;
+        fingerY = my;
+        fingerSpread = spread;
+        return true;
+    }
+
     @Override
     public boolean onTouchEvent(MotionEvent e) {
         float x = e.getX();
         float y = e.getY();
+        if (mapTouch(e)) {
+            return true;
+        }
         switch (e.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
                 pressed = hit(x, y);
@@ -1369,10 +1463,16 @@ final class CompanionView extends View {
             return;
         }
         if (b.action == T_ZOOM) {
-            zoomed = !zoomed;
-            if (listener != null) {
-                listener.onAction(A_PAGE, page); // asks for a fresh close-up
+            if (camera.whole()) {
+                camera.showParty(mapX, mapY);
+            } else {
+                camera.showWhole();
             }
+            invalidate();
+            return;
+        }
+        if (b.action == T_FIND) {
+            camera.showParty(mapX, mapY);
             invalidate();
             return;
         }

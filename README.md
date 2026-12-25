@@ -6,7 +6,7 @@ The game runs on the top screen; the bottom screen shows a live companion panel:
 - **Field:** party HP, PP, level and Djinn, plus touch buttons for the Psynergy, Djinn, Items and Status menus, L/R shortcuts, fast forward and quick save/load.
 - **Psynergy:** the Psynergy button lists every party member's field Psynergy (names read from your ROM); tap one to use it.
 - **Battle:** the panel switches here by itself when a battle starts, and back to whatever was open when it ends. It shows every fighter's agility and place in the turn order (predicted from agility while you pick commands, locked in once the round starts), enemy HP and elemental weakness. Enemy info can be switched off.
-- **World map (The Lost Age):** opens by itself when you step outside and follows your position, with every place marked. Switch between the whole world and a close-up. The picture is drawn from the ROM on the device.
+- **World map (The Lost Age):** opens by itself when you step outside and follows your position, with every place marked. Pinch to zoom, drag to look around, double-tap to zoom in on a spot or back out. The picture is drawn from the ROM on the device.
 - **Menus and the intro:** a menu opened on the world map keeps the map around it. The intro, title and file menus have nothing to extend, so they fill the height of the screen.
 - **Game size:** four sizes on the top screen; Small is about as big as the game looks on the Thor's bottom screen.
 - **Widescreen:** fills the space around the game with more of the scene, in towns, dungeons, battles and on the world map. The extra parts are drawn from the room data and artwork the game already keeps in memory; the original 240x160 picture is untouched.

@@ -630,19 +630,19 @@ public final class MainActivity extends Activity implements CompanionView.Listen
             }
 
             @Override
-            public void closeUp(int x, int y, int[] pixels) {
+            public void closeUp(int x, int y, int step, int[] pixels) {
                 Bitmap b = Bitmap.createBitmap(pixels, WorldMap.VIEW_W, WorldMap.VIEW_H, Bitmap.Config.ARGB_8888);
                 show(view -> {
                     if (view != null) {
-                        view.setCloseUp(b, x, y);
+                        view.setCloseUp(b, x, y, step);
                     }
                 });
             }
 
             @Override
-            public boolean wantsCloseUp() {
+            public int[] wantedDetail() {
                 CompanionView view = companion;
-                return view != null && view.wantsCloseUp();
+                return view == null ? null : view.wantedDetail();
             }
         };
     }
