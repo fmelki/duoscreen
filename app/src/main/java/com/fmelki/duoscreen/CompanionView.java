@@ -5,6 +5,7 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.RectF;
+import android.os.SystemClock;
 import android.text.format.DateFormat;
 import android.view.MotionEvent;
 import android.view.View;
@@ -17,6 +18,9 @@ import java.util.List;
 final class CompanionView extends View {
     interface Listener {
         void onAction(int action, int arg);
+
+        /** A button went down under a finger. Its action follows if the finger is lifted on it. */
+        void onPress();
     }
 
     // Actions sent to the listener
@@ -39,6 +43,7 @@ final class CompanionView extends View {
     static final int A_ASSIGN = 26;         // arg: Settings function for the selected button
     static final int A_PICKER_DONE = 27;
     static final int A_TURBO = 28;
+    static final int A_VIBRATION = 41;      // how strongly a press on the panel is felt
     static final int A_SWAP = 29;
     static final int A_PANEL_OFF = 30;
     static final int A_IMPORT_SAVE = 31;
@@ -172,7 +177,10 @@ final class CompanionView extends View {
     private int pageBeforeMap = PAGE_MAIN;
     private int confirmSlot = -1;
     private long confirmUntil;
-    private Btn pressed;
+    private Btn touched;                 // where the finger went down
+    private final Press press = new Press();
+    private final Runnable latePress = this::pressTouched;
+    private int vibration;
 
     CompanionView(Context context) {
         super(context);
@@ -290,7 +298,8 @@ final class CompanionView extends View {
             return;
         }
         page = newPage;
-        pressed = null;
+        touched = null;
+        press.clear();
         dragging = false;
         confirmSlot = -1;
         if (listener != null) {
@@ -343,6 +352,12 @@ final class CompanionView extends View {
 
     void setSpeedIndex(int index) {
         speedIndex = index;
+        invalidate();
+    }
+
+    /** Strength of the tick when a button is pressed (see Buzzer.LABELS). */
+    void setVibration(int level) {
+        vibration = level;
         invalidate();
     }
 
@@ -425,6 +440,9 @@ final class CompanionView extends View {
                 break;
         }
         drawButtons(c);
+        if (press.moving(SystemClock.uptimeMillis())) {
+            postInvalidateOnAnimation();
+        }
     }
 
     private String fastLabel() {
@@ -560,8 +578,9 @@ final class CompanionView extends View {
         float bh = 40 * dp;
         float gap = 6 * dp;
         float bottomRow = h - pad - bh;
-        layoutRow(row(new Btn(A_TURBO, 0, "Turbo: " + turboLabel, null, 0),
-                new Btn(A_RESET_CONTROLS, 0, "Reset to defaults", null, 0)), pad, w - pad, bottomRow, bh);
+        layoutRow(row(new Btn(A_TURBO, 0, "Turbo " + turboLabel, null, 0),
+                new Btn(A_VIBRATION, 0, "Vibration: " + Buzzer.LABELS[vibration], null, 0),
+                new Btn(A_RESET_CONTROLS, 0, "Reset", null, 0)), pad, w - pad, bottomRow, bh);
 
         listTop = top;
         listBottom = bottomRow - gap;
@@ -1032,28 +1051,26 @@ final class CompanionView extends View {
     }
 
     private void drawButton(Canvas c, Btn b) {
-        int kind = b.style; // the same order: normal, chosen, warning, disabled
-        if (b == pressed && b.style != 3) {
-            kind = GameLook.PRESSED;
-        }
-        text.window(c, b.rect, kind);
+        // The styles have the same order: normal, chosen, warning, disabled.
+        android.graphics.RectF face = text.button(c, b.rect, b.style,
+                press.depth(b.action, b.arg, SystemClock.uptimeMillis()));
         int textColor = b.style == 3 ? TEXT_3 : (b.style == 2 ? YELLOW : TEXT);
         float edge = 6 * text.unit();
-        float inner = b.rect.width() - 2 * edge;
+        float inner = face.width() - 2 * edge;
         if (b.sub == null) {
             fitText(b.label, b.size, inner);
             text.setColor(textColor);
             text.setTextAlign(Paint.Align.CENTER);
-            text.draw(c, b.label, b.rect.centerX(), text.centered(b.rect.centerY()));
+            text.draw(c, b.label, face.centerX(), text.centered(face.centerY()));
             text.setTextAlign(Paint.Align.LEFT);
         } else {
-            float left = b.rect.left + edge + 2 * dp;
+            float left = face.left + edge + 2 * dp;
             fitText(b.label, 13, inner - 4 * dp);
             text.setColor(textColor);
-            text.draw(c, b.label, left, b.rect.centerY() - 2 * dp);
+            text.draw(c, b.label, left, face.centerY() - 2 * dp);
             fitText(b.sub, 12, inner - 4 * dp);
             text.setColor(b.dimSub ? TEXT_3 : (b.style == 1 ? TEXT : YELLOW));
-            text.draw(c, b.sub, left, b.rect.centerY() + text.height() + 1 * dp);
+            text.draw(c, b.sub, left, face.centerY() + text.height() + 1 * dp);
         }
     }
 
@@ -1366,41 +1383,75 @@ final class CompanionView extends View {
         }
         switch (e.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
-                pressed = hit(x, y);
+                touched = hit(x, y);
                 downY = y;
                 downScroll = scrollY;
                 dragging = false;
-                invalidate();
+                if (touched != null && touched.inList) {
+                    postDelayed(latePress, 70); // it could be the start of scrolling
+                } else {
+                    pressTouched();
+                }
                 return true;
             case MotionEvent.ACTION_MOVE:
                 if (listVisible() && downY >= listTop && downY <= listBottom
                         && (dragging || Math.abs(y - downY) > 8 * dp)) {
                     dragging = true;
-                    pressed = null;
+                    letGo();
                     scrollY = downScroll - (y - downY);
                     invalidate();
+                } else if (touched != null && press.held() && !onTouched(x, y)) {
+                    press.up(SystemClock.uptimeMillis()); // slid off it: nothing happens on release
+                    invalidate();
+                } else if (touched != null && !press.held() && !touched.inList && onTouched(x, y)) {
+                    pressTouched(); // and back again
                 }
                 return true;
             case MotionEvent.ACTION_UP:
-                if (!dragging) {
-                    Btn b = hit(x, y);
-                    if (b != null && pressed != null && b.action == pressed.action && b.arg == pressed.arg) {
-                        performClick();
-                        handle(b);
+                if (!dragging && touched != null && onTouched(x, y)) {
+                    if (!press.held()) {
+                        pressTouched(); // a tap quicker than the wait above
                     }
+                    Btn b = hit(x, y);
+                    letGo();
+                    performClick();
+                    handle(b);
                 }
-                pressed = null;
+                letGo();
                 dragging = false;
-                invalidate();
                 return true;
             case MotionEvent.ACTION_CANCEL:
-                pressed = null;
+                letGo();
                 dragging = false;
-                invalidate();
                 return true;
             default:
                 return true;
         }
+    }
+
+    /** True if the finger is on the button it first touched. */
+    private boolean onTouched(float x, float y) {
+        Btn b = hit(x, y);
+        return b != null && b.action == touched.action && b.arg == touched.arg;
+    }
+
+    private void pressTouched() {
+        removeCallbacks(latePress);
+        if (touched == null || touched.style == 3) {
+            return;
+        }
+        press.down(touched.action, touched.arg, SystemClock.uptimeMillis());
+        if (listener != null) {
+            listener.onPress();
+        }
+        invalidate();
+    }
+
+    private void letGo() {
+        removeCallbacks(latePress);
+        touched = null;
+        press.up(SystemClock.uptimeMillis());
+        invalidate();
     }
 
     @Override

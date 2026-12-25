@@ -153,10 +153,39 @@ final class GameLook {
     static final int CHOSEN = 1;
     static final int WARNING = 2;
     static final int DISABLED = 3;
-    static final int PRESSED = 4;
+
+    private final RectF face = new RectF();
+
+    /**
+     * A button: a window standing out from the panel. depth 0 = up, 1 = pushed all the way in. Returns where its
+     * face is now, for the label.
+     */
+    RectF button(Canvas c, RectF r, int kind, float depth) {
+        int u = unit();
+        int left = Math.round(r.left);
+        int top = Math.round(r.top);
+        int right = Math.round(r.right);
+        int bottom = Math.round(r.bottom);
+        int travel = 4 * u;
+        int down = kind == DISABLED ? travel : Math.round(depth * 4) * u; // whole game pixels
+        // The side below the face, which disappears as it goes in
+        if (down < travel) {
+            int from = bottom - travel - 4 * u;
+            rect(c, left, from, right, bottom - u, 0xFF000000);
+            rect(c, left + u, from, right - u, bottom, 0xFF000000);
+            rect(c, left + u, from, right - u, bottom - u, tint(colors[SHADE + 1], kind));
+        }
+        face.set(left, top + down, right, bottom - travel + down);
+        window(c, face, kind, down > 0 && kind != DISABLED);
+        return face;
+    }
 
     /** A window with the game's frame, and its shading along the inside. */
     void window(Canvas c, RectF r, int kind) {
+        window(c, r, kind, false);
+    }
+
+    private void window(Canvas c, RectF r, int kind, boolean pushed) {
         int u = unit();
         int left = Math.round(r.left);
         int top = Math.round(r.top);
@@ -170,12 +199,13 @@ final class GameLook {
         if (x1 <= x0 || y1 <= y0) {
             return;
         }
-        int base = tint(colors[BASE], kind);
+        float shadow = pushed ? 0.22f : 0;
+        int base = mix(tint(colors[BASE], kind), 0xFF000000, shadow);
         rect(c, x0, y0, x1, y1, base);
         for (int i = 2; i >= 0; i--) {
-            // From the inside out, so the outermost lines end up on top. Pressed windows are lit from below.
-            int dark = tint(colors[(kind == PRESSED ? LIGHT : SHADE) + i], kind);
-            int light = tint(colors[(kind == PRESSED ? SHADE : LIGHT) + i], kind);
+            // From the inside out, so the outermost lines end up on top. Pushed in, the shadow is a good deal deeper.
+            int dark = mix(tint(colors[SHADE + i], kind), 0xFF000000, shadow * 2);
+            int light = mix(tint(colors[LIGHT + i], kind), 0xFF000000, shadow);
             int in = (2 - i) * u;
             rect(c, x0 + in, y1 - in - u, x1 - in, y1 - in, light);
             rect(c, x1 - in - u, y0 + in, x1 - in, y1 - in, light);
@@ -213,7 +243,6 @@ final class GameLook {
     private int tint(int color, int kind) {
         switch (kind) {
             case CHOSEN: return mix(color, highlight, 0.8f);
-            case PRESSED: return mix(color, highlight, 0.45f);
             case DISABLED: return mix(color, 0xFF000000, 0.45f);
             default: return color;
         }

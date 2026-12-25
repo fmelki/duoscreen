@@ -112,6 +112,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         super.onCreate(savedInstanceState);
         instance = this;
         settings = new Settings(getSharedPreferences("duoscreen", MODE_PRIVATE));
+        buzzer = new Buzzer(this);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
         gs1Rom = new File(getFilesDir(), "gs1.gba");
@@ -542,6 +543,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         }
         view.setListener(this);
         view.setLook(gameFont, gameColors);
+        view.setVibration(settings.vibration);
         refreshCompanion();
         refreshSlots();
         if (latest != null) {
@@ -552,6 +554,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
 
     // The game's own lettering and window colours, for the panel
     private volatile byte[] gameFont;
+    private Buzzer buzzer;
     private volatile int[] gameColors;
 
     // World map, as last drawn (UI thread)
@@ -974,6 +977,11 @@ public final class MainActivity extends Activity implements CompanionView.Listen
     // ---------------------------------------------------------------- touch
 
     @Override
+    public void onPress() {
+        buzzer.tick(settings.vibration);
+    }
+
+    @Override
     public void onAction(int action, int arg) {
         switch (action) {
             case CompanionView.A_PSYNERGY:
@@ -1099,6 +1107,13 @@ public final class MainActivity extends Activity implements CompanionView.Listen
             case CompanionView.A_SPEED:
                 settings.setSpeed(arg);
                 speedChanged = true;
+                break;
+            case CompanionView.A_VIBRATION:
+                settings.nextVibration();
+                buzzer.tick(settings.vibration); // to feel the new strength
+                if (companion != null) {
+                    companion.setVibration(settings.vibration);
+                }
                 break;
             case CompanionView.A_NAMES:
                 settings.setAllNames(!settings.allNames);

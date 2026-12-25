@@ -123,7 +123,7 @@ final class Settings {
 
     /** Turbo: frames per on/off cycle, and the matching presses per second. */
     static final int[] TURBO_PERIODS = {8, 6, 4, 2};
-    static final String[] TURBO_LABELS = {"7.5 per second", "10 per second", "15 per second", "30 per second"};
+    static final String[] TURBO_LABELS = {"7.5/s", "10/s", "15/s", "30/s"};
     static final int DEFAULT_TURBO = 1;
 
     // ---------------------------------------------------------------- screens
@@ -155,6 +155,7 @@ final class Settings {
     volatile int size;           // game size on the top screen, an index into VIEWS
     volatile boolean allNames;   // map: every place name, or only visited places
     volatile boolean noSlowdown; // faster game processor
+    volatile int vibration;      // of the panel's buttons, see Buzzer.LABELS
 
     Settings(SharedPreferences prefs) {
         this.prefs = prefs;
@@ -164,6 +165,7 @@ final class Settings {
         wide = prefs.getBoolean("wide", true);
         size = clamp(prefs.getInt("size", 0), VIEWS.length);
         allNames = prefs.getBoolean("allNames", true);
+        vibration = clamp(prefs.getInt("vibration", Buzzer.DEFAULT), Buzzer.LABELS.length);
         noSlowdown = prefs.getBoolean("noSlowdown", true);
         screens = clamp(prefs.getInt("screens", SCREENS_NORMAL), 3);
         String saved = prefs.getString("buttonMap", null);
@@ -316,6 +318,11 @@ final class Settings {
     void setAllNames(boolean on) {
         allNames = on;
         prefs.edit().putBoolean("allNames", on).apply();
+    }
+
+    void nextVibration() {
+        vibration = (vibration + 1) % Buzzer.LABELS.length;
+        prefs.edit().putInt("vibration", vibration).apply();
     }
 
     void setWide(boolean on) {
