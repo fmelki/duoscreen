@@ -135,6 +135,7 @@ struct DuoWide {
 	int seam[4], normal[4], seen[4], solid[4];
 	// What each line of this frame was drawn with; `regs` is the line being drawn now.
 	const uint16_t* regs;
+	const uint16_t* light;        // the line to take the first window from instead, or NULL
 	uint16_t lineRegs[LINES][REGS];
 	int32_t lineAff[LINES][4][4];
 	// Opening a menu on the world map makes the game store the screen over its map data and leave the map mode.
@@ -1219,6 +1220,47 @@ static bool insideWindow(uint16_t range, int v, int limit) {
 	return v >= start && v < end;
 }
 
+/**
+ * True for a circle of light around someone (Reveal), which belongs where it is. The game closes the lines above
+ * and below the circle at its middle, while a wipe always closes at the side of the screen.
+ */
+static bool spotlight(const DuoWide* w, int* middle) {
+	for (int y = 0; y < LINES; y++) {
+		uint16_t range = w->lineRegs[y][0x40 >> 1];
+		int start = range >> 8;
+		if ((w->lineRegs[y][0] & 0x2000) && start == (range & 0xFF) && start > 0 && start < 240) {
+			*middle = start;
+			return true;
+		}
+	}
+	return false;
+}
+
+/** How far the circle reaches from its middle on line y of the real screen, 0 = not at all. */
+static int lightReach(const DuoWide* w, int y, int middle) {
+	uint16_t range = w->lineRegs[y][0x40 >> 1];
+	int left = middle - (range >> 8);
+	int right = (range & 0xFF) - middle;
+	return left > right ? left : right;
+}
+
+/** The line of the real screen where the circle is as wide as it should be on row y, just above or below it. */
+static int lightLine(const DuoWide* w, int y, int middle) {
+	int edge = y < 0 ? 0 : LINES - 1;
+	int step = y < 0 ? -1 : 1;
+	int reach = lightReach(w, edge, middle);
+	if (reach <= 0) {
+		return edge; // it ends before the edge
+	}
+	// The circle is as wide again at its other end: from there on, follow it outwards.
+	int other = LINES - 1 - edge;
+	while (other != edge && lightReach(w, other, middle) < reach) {
+		other += step;
+	}
+	int line = other - (y - edge);
+	return line < 0 ? 0 : (line >= LINES ? LINES - 1 : line);
+}
+
 /** Which layers may show at (x, y). Beyond the real screen the nearest real column decides. */
 static int windowMask(const DuoWide* w, int x, int y) {
 	uint16_t dispcnt = io(w, 0);
@@ -1227,7 +1269,7 @@ static int windowMask(const DuoWide* w, int x, int y) {
 	}
 	x = x < 0 ? 0 : (x > 239 ? 239 : x);
 	for (int n = 0; n < 2; n++) {
-		if ((dispcnt & (0x2000 << n)) && insideWindow(io(w, 0x40 + n * 2), x, 240)
+		if ((dispcnt & (0x2000 << n)) && insideWindow(n == 0 && w->light ? w->light[0x40 >> 1] : io(w, 0x40 + n * 2), x, 240)
 				&& insideWindow(io(w, 0x44 + n * 2), y, 228)) {
 			return (io(w, 0x48) >> (n * 8)) & 0x3F;
 		}
@@ -1558,6 +1600,8 @@ static void finishFrame(DuoWide* w) {
 	int from = -w->left;
 	int to = 240 + w->right;
 	if (w->mode != 3) {
+		int middle = 0;
+		bool lit = w->mode == 1 && spotlight(w, &middle);
 		for (int y = -w->top; y < 160 + w->bottom; y++) {
 			if (y == 0) {
 				y = 160;
@@ -1575,8 +1619,10 @@ static void finishFrame(DuoWide* w) {
 				mapLine(w, y, 2, aff[2]);
 				mapLine(w, y, 3, aff[3]);
 			}
+			w->light = lit ? w->lineRegs[lightLine(w, y, middle)] : NULL;
 			drawRow(w, y, y, from, to, (const int32_t (*)[4]) aff, -1);
 		}
+		w->light = NULL;
 		return;
 	}
 	// Battle: the scenery sits in a window, with black above it. Extend it to the top of the picture and
@@ -1804,21 +1850,6 @@ static bool roomWiped(DuoWide* w) {
 	return false;
 }
 
-/**
- * True for a circle of light around someone (Reveal), which belongs where it is. The game closes the lines above
- * and below the circle at its middle, while a wipe always closes at the side of the screen.
- */
-static bool spotlight(const DuoWide* w) {
-	for (int y = 0; y < LINES; y++) {
-		uint16_t range = w->lineRegs[y][0x40 >> 1];
-		int start = range >> 8;
-		if ((w->lineRegs[y][0] & 0x2000) && start == (range & 0xFF) && start > 0 && start < 240) {
-			return true;
-		}
-	}
-	return false;
-}
-
 /** Draws a wipe of the room over the whole picture, instead of just the console's part of it. */
 static void showWipe(DuoWide* w) {
 	int width = 240 + 2 * w->side;
@@ -1906,7 +1937,8 @@ static void settleFrame(DuoWide* w) {
 	if (w->mode == 1) {
 		w->plainFor = black ? w->plainFor : 0;
 		w->opening = 0;
-		bool wiped = !black && roomWiped(w) && !spotlight(w);
+		int middle;
+		bool wiped = !black && roomWiped(w) && !spotlight(w, &middle);
 		w->wipedFor = wiped ? w->wipedFor + 1 : 0;
 		if (wiped && w->wipedFor < WIPE_LONG) {
 			showWipe(w);
