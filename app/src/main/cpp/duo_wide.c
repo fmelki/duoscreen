@@ -21,6 +21,7 @@
 #define ROOM_BLOCKS 0x20000  // 4 tilemap entries per block
 #define LINES 160
 #define BLOCK_BYTES 0xA000   // how much of that table the world map uses
+#define DRIFT_HOLD 30       // frames a layer must keep to the camera before it counts as scenery again
 #define WIPE_LONG 45         // windows that stay longer than this aren't a wipe
 #define OPENING 14           // frames the curtain takes
 #define PLAIN_LONG 30        // after this many frames without surroundings, show the game bigger
@@ -125,6 +126,8 @@ struct DuoWide {
 	int hintStride;
 	bool hintBackwards;
 	bool bounded;
+	int sentX, sentY; // where the game's record said the camera goes, a frame ago
+	int drifts[4];    // above 0 = this layer was seen moving on its own
 	int camX, minX, maxX;
 	int camY, minY, maxY;
 	// Battle layers. Scenery is a panorama that joins up with itself, so it can simply carry on past the
@@ -287,6 +290,47 @@ static bool readLayers(DuoWide* w, uint32_t off, int stride, bool backwards, boo
 	return true;
 }
 
+/**
+ * Finds the layers that move with the camera, and where the screen really is: the game's own record may already
+ * say where it goes next. Scenery is always exactly at the one or the other. Haze and clouds that drift on their
+ * own may start out there too, but must not take the view along with them.
+ */
+static void followCamera(DuoWide* w, int camX, int camY) {
+	int off[4];
+	int best = 0;
+	for (int bg = 3; bg > 0; bg--) {
+		struct Layer* l = &w->layer[bg];
+		int x = l->x - l->offX;
+		int y = l->y - l->offY;
+		l->follows = l->known && abs(x - camX) <= 8 && abs(y - camY) <= 8;
+		int now = abs(x - camX) + abs(y - camY);
+		int before = abs(x - w->sentX) + abs(y - w->sentY);
+		off[bg] = !l->known ? 99 : (now < before ? now : before);
+		if (l->follows && (!best || (w->drifts[bg] > 0) < (w->drifts[best] > 0)
+				|| ((w->drifts[bg] > 0) == (w->drifts[best] > 0) && off[bg] <= off[best]))) {
+			best = bg;
+		}
+	}
+	w->sentX = camX;
+	w->sentY = camY;
+	if (!best) {
+		return;
+	}
+	w->bounded = true;
+	w->camX = w->layer[best].x - w->layer[best].offX;
+	w->camY = w->layer[best].y - w->layer[best].offY;
+	for (int bg = 1; bg < 4; bg++) {
+		struct Layer* l = &w->layer[bg];
+		bool same = l->x - l->offX == w->camX && l->y - l->offY == w->camY;
+		if (!same && off[best] == 0) {
+			w->drifts[bg] = DRIFT_HOLD;
+		} else if (same && w->drifts[bg]) {
+			w->drifts[bg]--; // passing by, or scenery again in another room
+		}
+		l->follows = l->follows && same && (!w->drifts[bg] || bg == best);
+	}
+}
+
 /** The camera's limits sit just before the layer records: x, y, min x, min y, max x, max y. */
 static void readBounds(DuoWide* w) {
 	w->bounded = false;
@@ -313,17 +357,7 @@ static void readBounds(DuoWide* w) {
 		w->camY = v[1] >> 16;
 		w->minY = v[3] >> 16;
 		w->maxY = v[5] >> 16;
-		for (int bg = 3; bg > 0; bg--) {
-			struct Layer* l = &w->layer[bg];
-			int x = l->x - l->offX;
-			int y = l->y - l->offY;
-			l->follows = l->known && abs(x - (v[0] >> 16)) <= 8 && abs(y - (v[1] >> 16)) <= 8;
-			if (l->follows) {
-				w->bounded = true;
-				w->camX = x; // where the screen really is, not where it's about to go
-				w->camY = y;
-			}
-		}
+		followCamera(w, v[0] >> 16, v[1] >> 16);
 		return;
 	}
 }
@@ -771,6 +805,7 @@ static void studyRoom(DuoWide* w) {
 		memcpy(w->roomKey, key, sizeof(key));
 		memset(&w->roomEdge, 0, sizeof(w->roomEdge));
 		memset(w->ownEdge, 0, sizeof(w->ownEdge));
+		memset(w->drifts, 0, sizeof(w->drifts));
 		w->studied = 0;
 	}
 	int movedX = abs(w->camX - w->lastCamX);
