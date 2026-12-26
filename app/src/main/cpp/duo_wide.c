@@ -1188,6 +1188,12 @@ static void objLine(const DuoWide* w, int y, int from, int to, struct ObjPixel* 
 				}
 			}
 			if (!idx) {
+				// On the console, a see-through pixel lifts the sprite under it to its own priority. The game counts
+				// on that: an empty sprite over a torch brings the flame out in front of the doorway behind it.
+				if (o->set) {
+					o->prio = (uint8_t) prio;
+					o->semi = kind == 1;
+				}
 				continue;
 			}
 			o->set = true;
@@ -1798,6 +1804,21 @@ static bool roomWiped(DuoWide* w) {
 	return false;
 }
 
+/**
+ * True for a circle of light around someone (Reveal), which belongs where it is. The game closes the lines above
+ * and below the circle at its middle, while a wipe always closes at the side of the screen.
+ */
+static bool spotlight(const DuoWide* w) {
+	for (int y = 0; y < LINES; y++) {
+		uint16_t range = w->lineRegs[y][0x40 >> 1];
+		int start = range >> 8;
+		if ((w->lineRegs[y][0] & 0x2000) && start == (range & 0xFF) && start > 0 && start < 240) {
+			return true;
+		}
+	}
+	return false;
+}
+
 /** Draws a wipe of the room over the whole picture, instead of just the console's part of it. */
 static void showWipe(DuoWide* w) {
 	int width = 240 + 2 * w->side;
@@ -1885,7 +1906,7 @@ static void settleFrame(DuoWide* w) {
 	if (w->mode == 1) {
 		w->plainFor = black ? w->plainFor : 0;
 		w->opening = 0;
-		bool wiped = !black && roomWiped(w);
+		bool wiped = !black && roomWiped(w) && !spotlight(w);
 		w->wipedFor = wiped ? w->wipedFor + 1 : 0;
 		if (wiped && w->wipedFor < WIPE_LONG) {
 			showWipe(w);
