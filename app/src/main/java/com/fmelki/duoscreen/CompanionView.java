@@ -95,6 +95,7 @@ final class CompanionView extends View {
         boolean inList;  // part of the scrolling button list
         boolean dimSub;
         float size = 14;  // of the label, in dp
+        Bitmap icon;      // shown before the label
 
         final RectF rect = new RectF();
 
@@ -181,6 +182,7 @@ final class CompanionView extends View {
     private final Press press = new Press();
     private final Runnable latePress = this::pressTouched;
     private int vibration;
+    private final java.util.Map<Integer, Bitmap> icons = new java.util.HashMap<>();
 
     CompanionView(Context context) {
         super(context);
@@ -272,6 +274,22 @@ final class CompanionView extends View {
         if (colors != null && text.setColors(colors)) {
             invalidate();
         }
+    }
+
+    /** The game's Psynergy pictures by ability, and their 16 colours. Nulls = none (yet). */
+    void setIcons(java.util.Map<Integer, byte[]> pictures, int[] colors) {
+        icons.clear();
+        if (pictures != null && colors != null) {
+            int[] pixels = new int[PsynergyIcons.SIZE * PsynergyIcons.SIZE];
+            for (java.util.Map.Entry<Integer, byte[]> e : pictures.entrySet()) {
+                for (int i = 0; i < pixels.length; i++) {
+                    pixels[i] = colors[e.getValue()[i]];
+                }
+                icons.put(e.getKey(), Bitmap.createBitmap(pixels, PsynergyIcons.SIZE, PsynergyIcons.SIZE,
+                        Bitmap.Config.ARGB_8888));
+            }
+        }
+        invalidate();
     }
 
     void setPlaces(WorldMap.Place[] list, java.util.Set<Integer> been, boolean showAll) {
@@ -731,7 +749,12 @@ final class CompanionView extends View {
         float size = 16; // one for all of them
         for (GameState.Fighter f : s.party) {
             for (int id : f.fieldPsynergy) {
-                size = Math.min(size, fitText(GameState.psynergyName(id), size, cw - 12 * text.unit()));
+                float room = cw - 12 * text.unit();
+                if (icons.containsKey(id)) {
+                    text.setTextSize(16 * dp);
+                    room -= text.iconSize() + 4 * dp;
+                }
+                size = Math.min(size, fitText(GameState.psynergyName(id), size, room));
             }
             if (f.fieldPsynergy.length == 0) {
                 continue;
@@ -768,6 +791,7 @@ final class CompanionView extends View {
                 float yy = y + (i / cols) * (rh + gap);
                 Btn b = new Btn(A_CAST, (f.id << 16) | id, GameState.psynergyName(id), null, 0);
                 b.size = size;
+                b.icon = icons.get(id);
                 b.inList = true;
                 b.rect.set(x, yy, x + cw, yy + rh);
                 buttons.add(b);
@@ -1057,7 +1081,18 @@ final class CompanionView extends View {
         int textColor = b.style == 3 ? TEXT_3 : (b.style == 2 ? YELLOW : TEXT);
         float edge = 6 * text.unit();
         float inner = face.width() - 2 * edge;
-        if (b.sub == null) {
+        if (b.icon != null) {
+            // Like the game's own list: the picture in front, the name after it.
+            text.setTextSize(b.size * dp);
+            float is = text.iconSize();
+            fitText(b.label, b.size, inner - is - 4 * dp);
+            // A long name closes up the gaps rather than touching the edge.
+            float spare = Math.max(0, face.width() - 2 * edge - is - text.measureText(b.label));
+            float left = face.left + edge + Math.min(2 * dp, spare / 4);
+            text.icon(c, b.icon, left, face.centerY() - is / 2);
+            text.setColor(textColor);
+            text.draw(c, b.label, left + is + Math.min(4 * dp, spare / 3), text.centered(face.centerY()));
+        } else if (b.sub == null) {
             fitText(b.label, b.size, inner);
             text.setColor(textColor);
             text.setTextAlign(Paint.Align.CENTER);

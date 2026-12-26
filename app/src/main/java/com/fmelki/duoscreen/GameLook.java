@@ -97,6 +97,18 @@ final class GameLook {
         return out;
     }
 
+    /** The 16 colours of the menus' small pictures, from the game's first sprite palette (32 bytes), or null if faded. */
+    static int[] readIconColors(byte[] palette) {
+        if (entry(palette, 15) != 0x7FFF || entry(palette, 1) != 0) {
+            return null;
+        }
+        int[] out = new int[16];
+        for (int i = 1; i < 16; i++) {
+            out[i] = rgb(entry(palette, i)); // 0 stays see-through
+        }
+        return out;
+    }
+
     /** Uses colours from readColors. Returns true if they differ from the current ones. */
     boolean setColors(int[] now) {
         boolean changed = false;
@@ -355,6 +367,19 @@ final class GameLook {
         }
         ink.setColor(textColor);
         letters(c, t, x, top, u, 0, 0, 8);
+    }
+
+    /** The size of a small picture beside text of this size: one of its pixels is as big as one of the letters'. */
+    float iconSize() {
+        return PsynergyIcons.SIZE * letterUnit();
+    }
+
+    void icon(Canvas c, Bitmap picture, float x, float y) {
+        x = Math.round(x);
+        y = Math.round(y);
+        ink.setColor(0xFFFFFFFF);
+        dst.set(x, y, x + iconSize(), y + iconSize());
+        c.drawBitmap(picture, null, dst, ink);
     }
 
     private void letters(Canvas c, String t, float x, float top, int u, int addX, int addY, int size) {

@@ -543,6 +543,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         }
         view.setListener(this);
         view.setLook(gameFont, gameColors);
+        view.setIcons(profile == null ? null : profile.icons, iconColors);
         view.setVibration(settings.vibration);
         refreshCompanion();
         refreshSlots();
@@ -556,6 +557,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
     private volatile byte[] gameFont;
     private Buzzer buzzer;
     private volatile int[] gameColors;
+    private volatile int[] iconColors;
 
     // World map, as last drawn (UI thread)
     private Bitmap worldImage;
@@ -975,6 +977,12 @@ public final class MainActivity extends Activity implements CompanionView.Listen
     }
 
     // ---------------------------------------------------------------- touch
+
+    private void showIcons() {
+        if (companion != null) {
+            companion.setIcons(profile == null ? null : profile.icons, iconColors);
+        }
+    }
 
     @Override
     public void onPress() {
@@ -1468,6 +1476,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                     }
                 });
             }
+            runOnUiThread(MainActivity.this::showIcons);
             p.findNames(Emulator::nativeTextGet);
             if (p.nameBase < 0) {
                 return;
@@ -1607,6 +1616,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         private final WorldMap worldMap = profile.supported() ? new WorldMap(worldHost(game)) : null;
 
         private final byte[] palettes = new byte[64];
+        private final byte[] iconPalette = new byte[32];
 
         private void maybeReadState() {
             if (worldMap != null && !linkMode) {
@@ -1621,6 +1631,14 @@ public final class MainActivity extends Activity implements CompanionView.Listen
             latest = s;
             CompanionView view = companion;
             int[] colors = null;
+            if (iconColors == null && profile.supported()) {
+                Emulator.nativeReadMem(0x05000200, iconPalette, iconPalette.length); // the same all through the game
+                int[] found = GameLook.readIconColors(iconPalette);
+                if (found != null) {
+                    iconColors = found;
+                    runOnUiThread(MainActivity.this::showIcons);
+                }
+            }
             if (gameFont != null) {
                 Emulator.nativeReadMem(0x050001C0, palettes, palettes.length); // the menus' window colours
                 colors = GameLook.readColors(palettes);

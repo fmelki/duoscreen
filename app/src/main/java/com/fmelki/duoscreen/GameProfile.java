@@ -8,6 +8,8 @@ import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.BitSet;
+import java.util.HashMap;
+import java.util.Map;
 
 /**
  * Where a game keeps what the panel shows. Golden Sun and The Lost Age share an engine, so the records
@@ -39,6 +41,8 @@ final class GameProfile {
     int nameBase;
     /** Ability IDs that work outside battle. */
     BitSet field = new BitSet();
+    /** The pictures of those abilities (see PsynergyIcons.get); some have none. Not changed once read. */
+    volatile Map<Integer, byte[]> icons = new HashMap<>();
 
     private GameProfile(int kind, int pcBase, int enemyBase, int queue, int battleFlag,
                         int menuList, int menuCursor, int nameBase) {
@@ -88,6 +92,7 @@ final class GameProfile {
     /** Reads which abilities work in the field from the game's own ability table. */
     void readAbilities(File rom) {
         field = new BitSet();
+        icons = new HashMap<>();
         if (!supported()) {
             return;
         }
@@ -97,6 +102,12 @@ final class GameProfile {
             if (table < 0) {
                 return;
             }
+            int[] known = new int[PsynergyIcons.KNOWN_COUNT];
+            for (int i = 0; i < known.length; i++) {
+                known[i] = b.getShort(table + (PsynergyIcons.FIRST_KNOWN + i) * ABILITY_BYTES + 4) & 0xFFFF;
+            }
+            PsynergyIcons pictures = PsynergyIcons.find(b, known);
+            Map<Integer, byte[]> found = new HashMap<>();
             for (int id = 1; id < ABILITY_COUNT; id++) {
                 int at = table + id * ABILITY_BYTES;
                 if (at + ABILITY_BYTES > b.limit()) {
@@ -105,8 +116,13 @@ final class GameProfile {
                 // Marked usable outside battle, or has an effect on the map.
                 if ((b.get(at + 1) & 0x40) != 0 || b.get(at + 6) != 0) {
                     field.set(id);
+                    byte[] icon = pictures == null ? null : pictures.get(b.getShort(at + 4) & 0xFFFF);
+                    if (icon != null) {
+                        found.put(id, icon);
+                    }
                 }
             }
+            icons = found;
         } catch (IOException e) {
             // Leaves the touch Psynergy list empty.
         }
