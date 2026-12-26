@@ -2,11 +2,14 @@ package com.fmelki.duoscreen;
 
 /**
  * Casts one field Psynergy through the game's own menu: open it, pick a character, switch with R
- * until the right character's list is showing, move down to the ability, and press A.
+ * until the right character's list is showing, turn to the page the ability is on, move down to it, and press A.
  * It reads the menu's list from memory between steps, so it adapts to the party.
  * For games whose menu addresses aren't known, it finds them the first time by watching memory change.
  */
 final class CastTask {
+    /** The game lists this many at a time. Down and Up go round within the page; Right and Left turn it. */
+    private static final int PAGE = 5;
+
     interface Host {
         GameState latest();
 
@@ -22,6 +25,7 @@ final class CastTask {
     int hold;
     int holdKeys;
     int tries;
+    int pages;
     int downs;
     int polls;
     int[] previous = new int[0];
@@ -131,7 +135,8 @@ final class CastTask {
                         return 0;
                     }
                     // Still can't see it: give the menu time to settle, then count presses.
-                    downs = target;
+                    pages = target / PAGE;
+                    downs = target % PAGE;
                     wait = 24;
                     phase = 7;
                     return 0;
@@ -150,7 +155,7 @@ final class CastTask {
                 }
                 lastCursor = cursor;
                 polls = 0;
-                press(cursor < target ? Emulator.KEY_DOWN : Emulator.KEY_UP, 0);
+                press(toward(cursor), 0);
                 phase = 6;
                 break;
             }
@@ -164,7 +169,10 @@ final class CastTask {
                 return 0;
             }
             case 7:
-                if (downs > 0) {
+                if (pages > 0) {
+                    pages--;
+                    press(Emulator.KEY_RIGHT, 16);
+                } else if (downs > 0) {
                     downs--;
                     press(Emulator.KEY_DOWN, 8);
                 } else {
@@ -237,6 +245,16 @@ final class CastTask {
         return 0;
     }
 
+    /** The key that brings the cursor closer to the ability, the shorter way round. */
+    private int toward(int cursor) {
+        int count = (listLength + PAGE - 1) / PAGE;
+        int turn = Math.floorMod(target / PAGE - cursor / PAGE, count);
+        if (turn != 0) {
+            return turn * 2 <= count ? Emulator.KEY_RIGHT : Emulator.KEY_LEFT;
+        }
+        return cursor < target ? Emulator.KEY_DOWN : Emulator.KEY_UP;
+    }
+
     /** The game's menu is up but can't be steered reliably: hand it over rather than cast the wrong thing. */
     private void leaveMenuOpen() {
         done = true;
@@ -281,7 +299,12 @@ final class CastTask {
     private boolean movedLikeCursor(int c, byte[] snap2) {
         int before = GameState.u32(snap0, c);
         int after = GameState.u32(snap1, c);
-        return before >= 0 && before < listLength && after == (before + 1) % listLength
+        if (before < 0 || before >= listLength) {
+            return false;
+        }
+        int first = before - before % PAGE;
+        int rows = Math.min(PAGE, listLength - first);
+        return after == first + (before - first + 1) % rows
                 && GameState.u32(snap2, c) == before;
     }
 
@@ -323,7 +346,8 @@ final class CastTask {
 
     /**
      * The menu cursor's position in the list, or -1 if it can't be read. The game keeps it in three
-     * places while the list is open; trust it only when they agree.
+     * places while the list is open (the second counts from the top of the page); trust it only when
+     * the first and last agree, or all are changing over on the first page.
      */
     private int readCursor(int length) {
         Emulator.nativeReadMem(game.menuCursor, cursorBytes, cursorBytes.length);
