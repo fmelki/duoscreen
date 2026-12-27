@@ -25,7 +25,9 @@
 #define DRIFT_FOR 8          // frames it takes to tell the two apart
 #define SWAY_HOLD 60         // frames a layer must keep to the camera before it counts as scenery again
 #define ROOM_HOLD 30         // frames a new room gets to set its limits
-#define SHAKE 8              // the furthest an earthquake moves the picture
+#define SHAKE 32             // the furthest an earthquake moves the picture
+#define SHAKE_HOLD 8         // frames to wait for the next jolt
+#define SWING 40             // a shaking picture is back where it was within this many frames
 #define MAP_MARKS 256        // places of the room's map that are compared to tell rooms apart
 #define WIPE_LONG 45         // windows that stay longer than this aren't a wipe
 #define OPENING 14           // frames the curtain takes
@@ -141,7 +143,8 @@ struct DuoWide {
 		bool known;
 		int age;                     // frames since they were set for a new room
 		int limits[4], game[4];      // min x, max x, min y, max y: ours, and the game's own last ones
-		int restX, restY;            // where it was when a shake began
+		int restX, restY;            // where the camera was when a shake began
+		int gone;                    // frames since it was last there
 		int shaking;                 // frames for which the picture still has to move with the camera
 		bool lifted;                 // the game has taken the limits off for a while
 		uint16_t marks[MAP_MARKS];
@@ -424,20 +427,23 @@ static void settleLimits(DuoWide* w) {
 			w->own.lifted = memcmp(game, w->own.limits, sizeof(game)) != 0;
 			w->own.restX = w->camX;
 			w->own.restY = w->camY;
+			w->own.gone = 0;
 		} else {
 			memcpy(w->own.limits, game, sizeof(game));
 		}
 	}
 	if (w->own.lifted) {
-		w->own.shaking = SHAKE;
-		if (abs(w->camX - w->own.restX) > SHAKE || abs(w->camY - w->own.restY) > SHAKE) {
+		w->own.shaking = SHAKE_HOLD;
+		int off = apart(w->camX, w->camY, w->own.restX, w->own.restY);
+		w->own.gone = off <= 2 ? 0 : w->own.gone + 1;
+		if (off > SHAKE || (off > 8 && w->own.gone > SWING)) {
 			// Not a shake: the camera really goes somewhere else.
 			memcpy(w->own.limits, game, sizeof(game));
 			w->own.lifted = false;
 			w->own.shaking = 0;
 		}
 	} else if (w->camX < game[0] || w->camX > game[1] - 240 || w->camY < game[2] || w->camY > game[3] - LINES) {
-		w->own.shaking = SHAKE;
+		w->own.shaking = SHAKE_HOLD;
 	} else if (w->own.shaking) {
 		w->own.shaking--;
 	}
@@ -935,7 +941,7 @@ static void studyRoom(DuoWide* w) {
 	w->lastCamY = w->camY;
 	uint16_t dispcnt = io(w, 0);
 	int ground = 0;
-	for (int bg = 1; bg < 4; bg++) {
+	for (int bg = 1; bg < 4 && !w->own.shaking; bg++) { // what a shake uncovers says nothing about the room
 		const struct Layer* l = &w->layer[bg];
 		if (!(dispcnt & (0x100 << bg)) || !l->known) {
 			continue;
