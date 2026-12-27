@@ -21,7 +21,12 @@
 #define ROOM_BLOCKS 0x20000  // 4 tilemap entries per block
 #define LINES 160
 #define BLOCK_BYTES 0xA000   // how much of that table the world map uses
-#define DRIFT_HOLD 30       // frames a layer must keep to the camera before it counts as scenery again
+#define SWAY 4               // water may bob this far around the camera's position; haze goes further
+#define DRIFT_FOR 8          // frames it takes to tell the two apart
+#define SWAY_HOLD 60         // frames a layer must keep to the camera before it counts as scenery again
+#define ROOM_HOLD 30         // frames a new room gets to set its limits
+#define SHAKE 8              // the furthest an earthquake moves the picture
+#define MAP_MARKS 256        // places of the room's map that are compared to tell rooms apart
 #define WIPE_LONG 45         // windows that stay longer than this aren't a wipe
 #define OPENING 14           // frames the curtain takes
 #define PLAIN_LONG 30        // after this many frames without surroundings, show the game bigger
@@ -127,7 +132,20 @@ struct DuoWide {
 	bool hintBackwards;
 	bool bounded;
 	int sentX, sentY; // where the game's record said the camera goes, a frame ago
-	int drifts[4];    // above 0 = this layer was seen moving on its own
+	int strayed[4];   // frames in a row that each layer was away from the camera; stays at DRIFT_FOR
+	int awayX[4], awayY[4]; // where each layer was from the camera a frame ago
+	int stillFor;     // frames since the camera moved
+	int withCamera[4]; // frames in a row that each layer was next to it
+	// The room's limits, as opposed to those the game's camera has at the moment
+	struct {
+		bool known;
+		int age;                     // frames since they were set for a new room
+		int limits[4], game[4];      // min x, max x, min y, max y: ours, and the game's own last ones
+		int restX, restY;            // where it was when a shake began
+		int shaking;                 // frames for which the picture still has to move with the camera
+		bool lifted;                 // the game has taken the limits off for a while
+		uint16_t marks[MAP_MARKS];
+	} own;
 	int camX, minX, maxX;
 	int camY, minY, maxY;
 	// Battle layers. Scenery is a panorama that joins up with itself, so it can simply carry on past the
@@ -139,6 +157,8 @@ struct DuoWide {
 	// What each line of this frame was drawn with; `regs` is the line being drawn now.
 	const uint16_t* regs;
 	const uint16_t* light;        // the line to take the first window from instead, or NULL
+	int lightX;                   // the middle of the circle
+	int lastLightX;               // the same in the frame before, 0 = there was none
 	uint16_t lineRegs[LINES][REGS];
 	int32_t lineAff[LINES][4][4];
 	// Opening a menu on the world map makes the game store the screen over its map data and leave the map mode.
@@ -290,6 +310,12 @@ static bool readLayers(DuoWide* w, uint32_t off, int stride, bool backwards, boo
 	return true;
 }
 
+static int apart(int x, int y, int otherX, int otherY) {
+	int dx = abs(x - otherX);
+	int dy = abs(y - otherY);
+	return dx > dy ? dx : dy;
+}
+
 /**
  * Finds the layers that move with the camera, and where the screen really is: the game's own record may already
  * say where it goes next. Scenery is always exactly at the one or the other. Haze and clouds that drift on their
@@ -305,9 +331,17 @@ static void followCamera(DuoWide* w, int camX, int camY) {
 		l->follows = l->known && abs(x - camX) <= 8 && abs(y - camY) <= 8;
 		int now = abs(x - camX) + abs(y - camY);
 		int before = abs(x - w->sentX) + abs(y - w->sentY);
-		off[bg] = !l->known ? 99 : (now < before ? now : before);
-		if (l->follows && (!best || (w->drifts[bg] > 0) < (w->drifts[best] > 0)
-				|| ((w->drifts[bg] > 0) == (w->drifts[best] > 0) && off[bg] <= off[best]))) {
+		off[bg] = (now < before ? now : before) * 2;
+		// Layers of scenery agree with each other.
+		bool agrees = false;
+		for (int other = 1; other < 4; other++) {
+			const struct Layer* o = &w->layer[other];
+			agrees |= other != bg && o->known && o->x - o->offX == x && o->y - o->offY == y;
+		}
+		off[bg] += !agrees;
+		bool drifts = w->strayed[bg] >= DRIFT_FOR;
+		if (l->follows && (!best || drifts < (w->strayed[best] >= DRIFT_FOR)
+				|| (drifts == (w->strayed[best] >= DRIFT_FOR) && off[bg] <= off[best]))) {
 			best = bg;
 		}
 	}
@@ -317,18 +351,100 @@ static void followCamera(DuoWide* w, int camX, int camY) {
 		return;
 	}
 	w->bounded = true;
+	int wasX = w->camX;
+	int wasY = w->camY;
 	w->camX = w->layer[best].x - w->layer[best].offX;
 	w->camY = w->layer[best].y - w->layer[best].offY;
+	// Water may trail behind the camera or run ahead of it a little, more so when that hurries.
+	bool calm = off[best] < 2 && apart(w->camX, w->camY, wasX, wasY) <= 2;
+	w->stillFor = w->camX == wasX && w->camY == wasY ? w->stillFor + 1 : 0;
 	for (int bg = 1; bg < 4; bg++) {
 		struct Layer* l = &w->layer[bg];
-		bool same = l->x - l->offX == w->camX && l->y - l->offY == w->camY;
-		if (!same && off[best] == 0) {
-			w->drifts[bg] = DRIFT_HOLD;
-		} else if (same && w->drifts[bg]) {
-			w->drifts[bg]--; // passing by, or scenery again in another room
+		int x = l->x - l->offX;
+		int y = l->y - l->offY;
+		bool moves = x - w->camX != w->awayX[bg] || y - w->camY != w->awayY[bg];
+		w->awayX[bg] = x - w->camX;
+		w->awayY[bg] = y - w->camY;
+		int away = apart(x, y, w->camX, w->camY);
+		int behind = apart(x, y, wasX, wasY);
+		int ahead = apart(x, y, camX, camY);
+		away = behind < away ? behind : away;
+		away = ahead < away ? ahead : away;
+		w->withCamera[bg] = away > SWAY / 2 ? 0 : w->withCamera[bg] + 1;
+		if (w->withCamera[bg] > SWAY_HOLD) {
+			w->strayed[bg] = 0; // scenery again, in another room
+		} else if (away > SWAY / 2 && moves && w->stillFor > 4) {
+			w->strayed[bg] = DRIFT_FOR; // no need to wait: water doesn't go this far on its own
+		} else if (w->strayed[bg] < DRIFT_FOR && calm) {
+			w->strayed[bg] = away > SWAY ? w->strayed[bg] + 1 : 0;
 		}
-		l->follows = l->follows && same && (!w->drifts[bg] || bg == best);
+		l->follows = l->follows && (w->strayed[bg] < DRIFT_FOR || bg == best);
 	}
+}
+
+/** True if the map in memory is still that of the room our limits belong to; remembers it otherwise. */
+static bool sameMap(DuoWide* w) {
+	int changed = 0;
+	for (int i = 0; i < MAP_MARKS; i++) {
+		int at = (i * 8161 + 37) & 0x3FFF; // spread over the 128x128 blocks
+		uint16_t mark = ew32(w, ROOM_MAP + (uint32_t) at * 4) & 0xFFF;
+		changed += mark != w->own.marks[i];
+		w->own.marks[i] = mark;
+	}
+	return changed <= 3; // doors open, stones move
+}
+
+static bool holds(const int outer[4], const int inner[4]) {
+	return outer[0] <= inner[0] && outer[1] >= inner[1] && outer[2] <= inner[2] && outer[3] >= inner[3];
+}
+
+/**
+ * Keeps to the limits of the room itself. While the ground shakes (Tremor, Pound), the game takes those of its
+ * camera off or lets it stray past them a little, and the room next door would come into view.
+ */
+static void settleLimits(DuoWide* w) {
+	int game[4] = {w->minX, w->maxX, w->minY, w->maxY};
+	bool same = sameMap(w);
+	if (!same) {
+		w->own.age = 0;
+	}
+	bool changed = memcmp(game, w->own.game, sizeof(game)) != 0;
+	memcpy(w->own.game, game, sizeof(game));
+	if (!w->own.known || w->own.age < ROOM_HOLD) {
+		w->own.known = true;
+		w->own.lifted = false;
+		w->own.shaking = 0;
+		w->own.age++;
+		memcpy(w->own.limits, game, sizeof(game));
+		return;
+	}
+	if (changed) {
+		w->own.lifted = false;
+		if (game[0] == 0 && game[2] == 0 && holds(game, w->own.limits)) {
+			w->own.lifted = memcmp(game, w->own.limits, sizeof(game)) != 0;
+			w->own.restX = w->camX;
+			w->own.restY = w->camY;
+		} else {
+			memcpy(w->own.limits, game, sizeof(game));
+		}
+	}
+	if (w->own.lifted) {
+		w->own.shaking = SHAKE;
+		if (abs(w->camX - w->own.restX) > SHAKE || abs(w->camY - w->own.restY) > SHAKE) {
+			// Not a shake: the camera really goes somewhere else.
+			memcpy(w->own.limits, game, sizeof(game));
+			w->own.lifted = false;
+			w->own.shaking = 0;
+		}
+	} else if (w->camX < game[0] || w->camX > game[1] - 240 || w->camY < game[2] || w->camY > game[3] - LINES) {
+		w->own.shaking = SHAKE;
+	} else if (w->own.shaking) {
+		w->own.shaking--;
+	}
+	w->minX = w->own.limits[0];
+	w->maxX = w->own.limits[1];
+	w->minY = w->own.limits[2];
+	w->maxY = w->own.limits[3];
 }
 
 /** The camera's limits sit just before the layer records: x, y, min x, min y, max x, max y. */
@@ -348,7 +464,8 @@ static void readBounds(DuoWide* w) {
 		}
 		if (v[2] < 0 || v[3] < 0 || v[4] > (2048 << 16) || v[5] > (2048 << 16)
 				|| v[4] - v[2] < (240 << 16) || v[5] - v[3] < (160 << 16)
-				|| v[0] < v[2] || v[0] > v[4] - (240 << 16) || v[1] < v[3] || v[1] > v[5] - (160 << 16)) {
+				|| v[0] < v[2] - (SHAKE << 16) || v[0] > v[4] - ((240 - SHAKE) << 16)
+				|| v[1] < v[3] - (SHAKE << 16) || v[1] > v[5] - ((LINES - SHAKE) << 16)) {
 			continue;
 		}
 		w->camX = v[0] >> 16;
@@ -358,6 +475,9 @@ static void readBounds(DuoWide* w) {
 		w->minY = v[3] >> 16;
 		w->maxY = v[5] >> 16;
 		followCamera(w, v[0] >> 16, v[1] >> 16);
+		if (w->bounded) {
+			settleLimits(w);
+		}
 		return;
 	}
 }
@@ -805,7 +925,7 @@ static void studyRoom(DuoWide* w) {
 		memcpy(w->roomKey, key, sizeof(key));
 		memset(&w->roomEdge, 0, sizeof(w->roomEdge));
 		memset(w->ownEdge, 0, sizeof(w->ownEdge));
-		memset(w->drifts, 0, sizeof(w->drifts));
+		memset(w->strayed, 0, sizeof(w->strayed));
 		w->studied = 0;
 	}
 	int movedX = abs(w->camX - w->lastCamX);
@@ -916,6 +1036,12 @@ static int viewStart(int cam, int screen, int margin, int min, int max) {
 
 /** Stops the view at the room's edges; the party walks on towards the side of the picture. */
 static void aimView(DuoWide* w) {
+	if (w->own.shaking && w->studied > 24) {
+		// Everything shakes, so the added parts have to as well.
+		w->startX = w->camX - w->left;
+		w->startY = w->camY - w->top;
+		return;
+	}
 	int x = viewStart(w->camX, 240, w->side, w->minX, w->maxX);
 	int y = viewStart(w->camY, LINES, w->tall, w->minY, w->maxY);
 	if (w->studied > 24) {
@@ -1302,9 +1428,15 @@ static int windowMask(const DuoWide* w, int x, int y) {
 	if (!(dispcnt & 0xE000)) {
 		return 0x3F;
 	}
-	x = x < 0 ? 0 : (x > 239 ? 239 : x);
+	int nearest = x < 0 ? 0 : (x > 239 ? 239 : x);
 	for (int n = 0; n < 2; n++) {
-		if ((dispcnt & (0x2000 << n)) && insideWindow(n == 0 && w->light ? w->light[0x40 >> 1] : io(w, 0x40 + n * 2), x, 240)
+		uint16_t range = n == 0 && w->light ? w->light[0x40 >> 1] : io(w, 0x40 + n * 2);
+		int across = nearest;
+		if (n == 0 && w->light && x != nearest) {
+			across = 2 * w->lightX - x; // the circle reaches as far here as it does on its other side
+			across = across < 0 ? 0 : (across > 239 ? 239 : across);
+		}
+		if ((dispcnt & (0x2000 << n)) && insideWindow(range, nearest, 240) && insideWindow(range, across, 240)
 				&& insideWindow(io(w, 0x44 + n * 2), y, 228)) {
 			return (io(w, 0x48) >> (n * 8)) & 0x3F;
 		}
@@ -1637,6 +1769,7 @@ static void finishFrame(DuoWide* w) {
 	if (w->mode != 3) {
 		int middle = 0;
 		bool lit = w->mode == 1 && spotlight(w, &middle);
+		w->lastLightX = lit ? middle : 0;
 		for (int y = -w->top; y < 160 + w->bottom; y++) {
 			if (y == 0) {
 				y = 160;
@@ -1654,6 +1787,7 @@ static void finishFrame(DuoWide* w) {
 				mapLine(w, y, 2, aff[2]);
 				mapLine(w, y, 3, aff[3]);
 			}
+			w->lightX = middle;
 			w->light = lit ? w->lineRegs[lightLine(w, y, middle)] : NULL;
 			drawRow(w, y, y, from, to, (const int32_t (*)[4]) aff, -1);
 		}
@@ -2089,6 +2223,9 @@ static void drawLine(struct GBAVideoRenderer* renderer, int y) {
 		measureSeam(w, 2, y, aff[2]);
 	}
 	const int32_t (*lines)[4] = (const int32_t (*)[4]) aff;
+	// The circle isn't complete yet, but its middle stays where it was.
+	w->light = w->mode == 1 && w->lastLightX ? w->lineRegs[y] : NULL;
+	w->lightX = w->lastLightX;
 	if (w->mode == 3 && !w->full) {
 		// Battle layers swap jobs from one frame to the next, so wait until the whole frame is known.
 	} else if (!w->mode) {
@@ -2099,6 +2236,7 @@ static void drawLine(struct GBAVideoRenderer* renderer, int y) {
 		drawRow(w, y, y, -w->left, 0, lines, -1);
 		drawRow(w, y, y, 240, 240 + w->right, lines, -1);
 	}
+	w->light = NULL;
 	uint32_t* middle = &w->out[(y + w->top) * (240 + 2 * w->side) + w->left];
 	if (!w->mode || (!w->full && !(y < w->ghostsUntil || y >= w->ghostsFrom))) {
 		memcpy(middle, &sw->outputBuffer[sw->outputBufferStride * y], 240 * sizeof(uint32_t));
