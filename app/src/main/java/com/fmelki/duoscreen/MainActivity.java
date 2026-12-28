@@ -1300,10 +1300,8 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         private int written;        // audio frames handed to the track
         private SoundQueue sound;
         private final short[] silence = new short[8192];
-        private double fpsScale = 1.0;
+        private final Pacer pacer = new Pacer(GBA_FPS);
         private long seenTick;
-        private long halfTick;
-        private long clockNext;
         private long frames;
         private long lastRead;
 
@@ -1333,8 +1331,6 @@ public final class MainActivity extends Activity implements CompanionView.Listen
             loadPsynergyNames();
             track = createTrack(outputRate);
 
-            final double frameNs = 1e9 / GBA_FPS;
-            long timerNext = System.nanoTime();
             boolean wasFast = false;
             long ffStart = 0;
             long ffFrames = 0;
@@ -1347,9 +1343,9 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                         track.pause();
                     }
                     wasFast = false;
+                    pacer.restart();
                     sleepQuietly(30);
-                    timerNext = System.nanoTime();
-                    meterStart = timerNext;
+                    meterStart = System.nanoTime();
                     meterFrames = 0;
                     continue;
                 }
@@ -1369,6 +1365,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                     meterFrames++;
                     publishFrame();
                     maybeReadState();
+                    pacer.restart();
                     continue;
                 }
                 boolean fast = fastToggle || fastHeld;
@@ -1412,21 +1409,18 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                         publishFrame();
                     }
                     wasFast = true;
-                    timerNext = System.nanoTime();
+                    pacer.restart();
                 } else {
-                    if (wasFast) {
-                        wasFast = false;
-                        timerNext = System.nanoTime();
-                    }
+                    wasFast = false;
                     if (track != null && track.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
                         sound.restart();
                         track.play();
                     }
-                    // One game frame per screen refresh keeps motion even; sound is nudged to match.
+                    // Game frames go in step with the screen, which keeps motion even; sound is nudged to match.
                     long tick = vsync.await(seenTick, 25);
-                    boolean timedOut = tick == seenTick;
+                    boolean refreshed = tick != seenTick;
                     seenTick = tick;
-                    int n = framesForRefresh(timedOut, frameNs);
+                    int n = pacer.framesDue(refreshed ? vsync.lastNs() : System.nanoTime(), refreshed);
                     for (int i = 0; i < n; i++) {
                         stepFrame(true, i == n - 1);
                         meterFrames++;
@@ -1510,33 +1504,6 @@ public final class MainActivity extends Activity implements CompanionView.Listen
             }
         };
 
-        /** How many game frames to run for this display refresh. */
-        private int framesForRefresh(boolean timedOut, double frameNs) {
-            long now = System.nanoTime();
-            double p = vsync.periodNs();
-            if (!timedOut && Math.abs(p - 1e9 / 60) < 800_000) {
-                fpsScale = (1e9 / p) / GBA_FPS;
-                clockNext = 0;
-                return 1;
-            }
-            if (!timedOut && Math.abs(p - 1e9 / 120) < 500_000) {
-                fpsScale = (1e9 / (2 * p)) / GBA_FPS;
-                clockNext = 0;
-                return (++halfTick & 1) == 0 ? 1 : 0;
-            }
-            // Other refresh rates, or no refresh signal: run by the clock at the GBA's own rate.
-            fpsScale = 1.0;
-            if (clockNext == 0 || now - clockNext > 100_000_000L) {
-                clockNext = now;
-            }
-            int frames = 0;
-            while (clockNext <= now && frames < 3) {
-                clockNext += (long) frameNs;
-                frames++;
-            }
-            return frames;
-        }
-
         /** Runs one game frame and queues its sound, keeping the sound queue at a steady level. */
         private void stepFrame(boolean withSound, boolean shown) {
             Emulator.nativeSkipView(!shown);
@@ -1582,7 +1549,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                 if (!sound.skip) {
                     queueSound(audio, n);
                 }
-                Emulator.nativeSetRateAdjust(fpsScale / sound.ratio);
+                Emulator.nativeSetRateAdjust(pacer.scale / sound.ratio);
             }
         }
 

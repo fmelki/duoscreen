@@ -4,10 +4,7 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.view.Choreographer;
 
-/**
- * Ticks once per display refresh, so game frames can be shown at an even rhythm.
- * Also measures the refresh period (60 Hz, 120 Hz, ...).
- */
+/** Ticks once per display refresh, so game frames can be shown at an even rhythm. */
 final class VsyncClock implements Choreographer.FrameCallback {
     private final Object lock = new Object();
     private final HandlerThread thread = new HandlerThread("duoscreen-vsync");
@@ -15,7 +12,6 @@ final class VsyncClock implements Choreographer.FrameCallback {
     private volatile boolean running = true;
     private long ticks;
     private long lastNs;
-    private double periodNs = 1e9 / 60.0;
 
     void start() {
         thread.start();
@@ -37,13 +33,6 @@ final class VsyncClock implements Choreographer.FrameCallback {
             return;
         }
         synchronized (lock) {
-            if (lastNs != 0) {
-                long delta = frameTimeNanos - lastNs;
-                // Ignore missed refreshes when measuring the period.
-                if (delta > 0 && delta < periodNs * 1.6) {
-                    periodNs += (delta - periodNs) * 0.05;
-                }
-            }
             lastNs = frameTimeNanos;
             ticks++;
             lock.notifyAll();
@@ -71,9 +60,10 @@ final class VsyncClock implements Choreographer.FrameCallback {
         }
     }
 
-    double periodNs() {
+    /** When the latest refresh was, on the clock of System.nanoTime. */
+    long lastNs() {
         synchronized (lock) {
-            return periodNs;
+            return lastNs;
         }
     }
 }
