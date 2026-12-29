@@ -409,7 +409,9 @@ bool duo_save_state(DuoCore* duo, const char* path) {
 	if (!vf) {
 		return false;
 	}
+	wide_before_save(duo->wide);
 	bool ok = mCoreSaveStateNamed(duo->core, vf, SAVESTATE_SAVEDATA | SAVESTATE_RTC);
+	wide_after_save(duo->wide);
 	vf->close(vf);
 	return ok;
 }

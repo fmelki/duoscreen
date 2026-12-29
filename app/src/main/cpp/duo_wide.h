@@ -41,6 +41,10 @@ bool wide_world_row(DuoWide*, int row, uint32_t* out);
 // A piece of the world in full detail, taking every step-th pixel from (x, y) on.
 bool wide_world_view(DuoWide*, int x, int y, int step, int width, int height, uint32_t* out);
 
+// Around writing a save state: takes our marks out of the game's memory, and puts them back.
+void wide_before_save(DuoWide*);
+void wide_after_save(DuoWide*);
+
 #ifdef DUO_WIDE_TEST
 void wide_test_full(DuoWide*, bool on); // draw the middle with our own code too, to compare with the core
 #endif

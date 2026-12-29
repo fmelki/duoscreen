@@ -37,6 +37,14 @@
 #define MAX_SITES 40
 #define PLACED 1024          // sprite positions remembered (a few frames' worth)
 #define SPRITE_MARK 0xD5     // breakpoint number placed where the game checks a sprite's y
+#define MAX_LOCALS 96         // places in one area's own code
+#define LOCAL_FROM 0x8000    // where the game loads the code that belongs to an area
+#define LOCAL_TO 0xFF00
+#define TRACE 56             // instructions to look back from where a position is cut to size
+#define MAP_TILES 256        // the most a room can be wide or high, in tiles
+#define FLAKES 20            // so many equal see-through sprites are weather
+#define COPIES 9
+#define FAST 40              // how far the camera can go within a frame
 #define REGS 44              // display registers 0x00-0x56
 #define SOLID 0x8000         // marks a drawn pixel in the row buffers
 #define MAX_COLUMNS (240 + 2 * WIDE_MAX_SIDE)
@@ -99,6 +107,12 @@ struct DuoWide {
 	struct Placed placed[PLACED];
 	int objY[128];                // where each sprite really is, beyond the 8 bits the console keeps
 	unsigned placedNext;
+	int ripples;                  // layers that the game moves anew for every line, as bits
+	int splits;                   // layers that jump elsewhere partway down the screen, as bits
+	bool hurried;                 // the picture is more than a small step behind the game's records
+	bool wildRipples;             // the first line still has what the last one was drawn with
+	uint32_t weather;             // what every flake of falling snow looks like, 0 = there is none
+	uint32_t weatherAt;           // when it was last seen
 	struct World world;
 	struct mCore* (*openHelper)(void*);
 	void* openWith;
@@ -106,7 +120,9 @@ struct DuoWide {
 	bool remapped;
 	int16_t rowX[MAX_COLUMNS], rowY[MAX_COLUMNS];
 	uint8_t rowPast[MAX_COLUMNS]; // how far past the edge a reflected pixel is
-	struct Edges roomEdge;      // of the room itself
+	uint8_t bare[2][MAP_TILES]; // columns and rows of the room, in tiles, that hold nothing from end to end
+	int bareLooks;              // frames left in which to look for them
+	int shown[4];               // how far the real screen has been: left, right, top, bottom
 	struct Edges ownEdge[4];    // of backdrops that move on their own
 	int roomKey[4];             // the limits these were learned with
 	int lastCamX, lastCamY;
@@ -120,6 +136,19 @@ struct DuoWide {
 		uint16_t compare;
 		uint8_t regX, regY, back; // for effects: where the position is, and how far the sprite starts before it
 	} sites[MAX_SITES];
+	struct {
+		uint32_t off;     // in EWRAM
+		uint16_t op;      // the instruction that belongs there
+		uint8_t cond;     // for checks: the condition of the branch that follows
+		bool hides;       // that branch skips the sprite, rather than leading to it
+		bool check, down; // a check, of y rather than x; otherwise the place where y is cut to 8 bits
+		uint8_t regX;
+		int off0;         // how much is added to the position for the check
+		int limit;
+	} locals[MAX_LOCALS];
+	uint32_t splitAt;          // where in EWRAM the area keeps the line at which it switches a layer over, 0 = nowhere
+	int localCount;
+	int localScans, localWait; // searches left to do, and frames until the next
 	int mode;         // decided at the top of each frame
 	int shownMode;
 	struct Layer layer[4];
@@ -233,8 +262,8 @@ static int s_scanWork;
 static int roomMatches(const DuoWide* w, int bg, const struct Layer* l, int step, int* total) {
 	uint16_t cnt = io(w, 0x08 + bg * 2);
 	uint32_t screen = ((cnt >> 8) & 31) * 0x800;
-	int sx = (io(w, 0x10 + bg * 4) & 0xFF) >> 3;
-	int sy = (io(w, 0x12 + bg * 4) & 0xFF) >> 3;
+	int sx = (l->x & 0xFF) >> 3;
+	int sy = (l->y & 0xFF) >> 3;
 	int hits = 0;
 	int n = 0;
 	for (int y = 0; y < 20; y += step) {
@@ -268,12 +297,21 @@ static void readMasks(uint32_t packed, struct Layer* l) {
 	}
 }
 
+static int apart(int x, int y, int otherX, int otherY) {
+	int dx = abs(x - otherX);
+	int dy = abs(y - otherY);
+	return dx > dy ? dx : dy;
+}
+
 /** Reads the layer positions from the game's own records at off; false if they don't fit the screen. */
 static bool readLayers(DuoWide* w, uint32_t off, int stride, bool backwards, bool checkTiles) {
 	uint16_t dispcnt = io(w, 0);
 	struct Layer found[4];
+	int stepX[4], stepY[4];
+	int wild = 0;  // layers whose first line isn't where they are
+	int split = 0;
+	int calm = 0;  // one that is
 	memset(found, 0, sizeof(found));
-	bool any = false;
 	for (int bg = 1; bg < 4; bg++) {
 		if (!(dispcnt & (0x100 << bg))) {
 			continue;
@@ -282,18 +320,61 @@ static bool readLayers(DuoWide* w, uint32_t off, int stride, bool backwards, boo
 		int x = (int32_t) ew32(w, at) >> 16;
 		int y = (int32_t) ew32(w, at + 4) >> 16;
 		// The game updates its records a moment before the screen: allow a small step between them.
-		int stepX = (int8_t) (x - io(w, 0x10 + bg * 4));
-		int stepY = (int8_t) (y - io(w, 0x12 + bg * 4));
-		if (abs(stepX) > 8 || abs(stepY) > 8) {
-			return false;
+		stepX[bg] = (int8_t) (x - io(w, 0x10 + bg * 4));
+		stepY[bg] = (int8_t) (y - io(w, 0x12 + bg * 4));
+		int step = apart(stepX[bg], stepY[bg], 0, 0);
+		if (step > 8) {
+			// Some places switch a layer over partway down, like the foam under the waterfalls, or move it anew on
+			// every line. The first line still shows the lower part then, but the next one is right.
+			const uint16_t* next = w->lineRegs[1];
+			int nextX = (int8_t) (x - next[(0x10 + bg * 4) >> 1]);
+			int nextY = (int8_t) (y - next[(0x12 + bg * 4) >> 1]);
+			bool ripples = w->ripples >> bg & 1;
+			uint32_t offX = ew32(w, at + 8);
+			uint32_t offY = ew32(w, at + 12);
+			if ((ripples || apart(nextX, nextY, 0, 0) <= 8) && !((offX | offY) & 0xFFFFFF) && !(offX >> 28)
+					&& !(offY >> 28) && (unsigned) x < 4096 && (unsigned) y < 4096
+					&& ew32(w, at + 16) - 1 < 0x40000 && ew32(w, at + 20) - 1 < 0x40000) { // its speed
+				wild |= 1 << bg;
+				split |= ripples ? 0 : 1 << bg;
+				stepX[bg] = ripples && apart(nextX, nextY, 0, 0) > 8 ? 0 : nextX;
+				stepY[bg] = ripples && apart(nextX, nextY, 0, 0) > 8 ? 0 : nextY;
+			} else if (w->structAt != off || !checkTiles || step > FAST) {
+				return false;
+			} else {
+				w->hurried = true; // e.g. when the camera follows a fall; the tiles will tell
+			}
 		}
 		struct Layer* l = &found[bg];
 		l->known = true;
-		l->x = x - stepX;
-		l->y = y - stepY;
+		l->x = x;
+		l->y = y;
 		l->offX = (int32_t) ew32(w, at + 8) >> 16;
 		l->offY = (int32_t) ew32(w, at + 12) >> 16;
 		readMasks(ew32(w, at + 0x28), l);
+		if (!(wild >> bg & 1)) {
+			calm = !calm || !(w->ripples >> bg & 1) ? bg : calm;
+		}
+	}
+	bool any = false;
+	for (int bg = 1; bg < 4; bg++) {
+		struct Layer* l = &found[bg];
+		if (!l->known) {
+			continue;
+		}
+		const struct Layer* c = &found[calm];
+		if ((wild >> bg & 1) && calm && l->x - l->offX == c->x - c->offX && l->y - l->offY == c->y - c->offY) {
+			stepX[bg] = stepX[calm]; // both move with the room
+			stepY[bg] = stepY[calm];
+		}
+	}
+	for (int bg = 1; bg < 4; bg++) {
+		struct Layer* l = &found[bg];
+		if (!l->known) {
+			continue;
+		}
+		l->x -= stepX[bg];
+		l->y -= stepY[bg];
 		if (checkTiles && !layerFits(w, bg, l)) {
 			// Other layouts: no offset, one big map.
 			l->offX = 0;
@@ -309,14 +390,10 @@ static bool readLayers(DuoWide* w, uint32_t off, int stride, bool backwards, boo
 	if (!any) {
 		return false;
 	}
+	w->wildRipples = wild != 0;
+	w->splits = split;
 	memcpy(w->layer, found, sizeof(found));
 	return true;
-}
-
-static int apart(int x, int y, int otherX, int otherY) {
-	int dx = abs(x - otherX);
-	int dy = abs(y - otherY);
-	return dx > dy ? dx : dy;
 }
 
 /**
@@ -327,11 +404,12 @@ static int apart(int x, int y, int otherX, int otherY) {
 static void followCamera(DuoWide* w, int camX, int camY) {
 	int off[4];
 	int best = 0;
+	int near = w->hurried ? FAST : 8;
 	for (int bg = 3; bg > 0; bg--) {
 		struct Layer* l = &w->layer[bg];
 		int x = l->x - l->offX;
 		int y = l->y - l->offY;
-		l->follows = l->known && abs(x - camX) <= 8 && abs(y - camY) <= 8;
+		l->follows = l->known && abs(x - camX) <= near && abs(y - camY) <= near;
 		int now = abs(x - camX) + abs(y - camY);
 		int before = abs(x - w->sentX) + abs(y - w->sentY);
 		off[bg] = (now < before ? now : before) * 2;
@@ -410,6 +488,8 @@ static void settleLimits(DuoWide* w) {
 	bool same = sameMap(w);
 	if (!same) {
 		w->own.age = 0;
+		w->localScans = 3;
+		w->localWait = 1;
 	}
 	bool changed = memcmp(game, w->own.game, sizeof(game)) != 0;
 	memcpy(w->own.game, game, sizeof(game));
@@ -795,6 +875,7 @@ struct ObjPixel {
 	uint8_t prio;
 	bool set;
 	bool semi;
+	bool flake; // part of falling snow
 };
 
 /** Columns past the edge of the real screen, reflected back onto it. */
@@ -925,11 +1006,95 @@ static void learnEdges(const DuoWide* w, int bg, int x, int y, struct Edges* e) 
 }
 
 /** Works out, for the room on screen, how its sides should be carried on. */
+/** True if nothing is drawn on this tile of the room, by any layer that moves along with it. */
+static bool bareAt(const DuoWide* w, int x, int y) {
+	uint16_t dispcnt = io(w, 0);
+	for (int bg = 1; bg < 4; bg++) {
+		const struct Layer* l = &w->layer[bg];
+		// A pattern that repeats without end isn't scenery, even while it happens to be in step with the room.
+		if ((dispcnt & (0x100 << bg)) && l->known && l->follows && l->maskX > 511 && l->maskY > 511
+				&& tileKind(w, bg, layerX(l, x - w->camX), layerY(l, y - w->camY)) != 2) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/** Finds the columns and rows of the room, within the game's limits, that are empty from one end to the other. */
+static void findBare(DuoWide* w) {
+	int x0 = w->minX >> 3;
+	int x1 = (w->maxX + 7) >> 3;
+	int y0 = w->minY >> 3;
+	int y1 = (w->maxY + 7) >> 3;
+	if (x0 < 0 || y0 < 0 || x1 > MAP_TILES || y1 > MAP_TILES || w->minX & 7 || w->minY & 7) {
+		return;
+	}
+	memset(w->bare, 0, sizeof(w->bare));
+	memset(w->bare[0] + x0, 1, (size_t) (x1 - x0));
+	for (int y = y0; y < y1; y++) {
+		w->bare[1][y] = 1;
+		for (int x = x0; x < x1; x++) {
+			if ((w->bare[0][x] || w->bare[1][y]) && !bareAt(w, x * 8 + 4, y * 8 + 4)) {
+				w->bare[0][x] = 0;
+				w->bare[1][y] = 0;
+			}
+		}
+	}
+}
+
+/** Moves the room's limits to where its artwork stops, if that's a clean cut: what follows may be another room. */
+static void stopAtBare(DuoWide* w) {
+	const int now[4] = {w->camX, w->camX + 240, w->camY, w->camY + LINES};
+	int* limit[4] = {&w->minX, &w->maxX, &w->minY, &w->maxY};
+	// A sky or sea that repeats without end fills whatever the room leaves open.
+	bool sky[2] = {false, false};
+	uint16_t dispcnt = io(w, 0);
+	for (int bg = 1; bg < 4; bg++) {
+		const struct Layer* l = &w->layer[bg];
+		if ((dispcnt & (0x100 << bg)) && l->known) {
+			sky[0] |= l->maskX <= 511;
+			sky[1] |= l->maskY <= 511;
+		}
+	}
+	for (int k = 0; k < 4; k++) {
+		const uint8_t* bare = w->bare[k >> 1];
+		int end = *limit[k];
+		if (sky[k >> 1]) {
+			// Then only stop where another room follows.
+			int t = k & 1 ? (end + 7) >> 3 : (end >> 3) - 1;
+			for (; k & 1 ? t > 0 && bare[t - 1] : t + 1 < MAP_TILES && bare[t + 1]; t += k & 1 ? -1 : 1) {
+				end = k & 1 ? (t - 1) * 8 : (t + 2) * 8;
+			}
+		}
+		if (k & 1) {
+			w->shown[k] = now[k] > w->shown[k] ? now[k] : w->shown[k];
+			for (int t = (w->shown[k] + 7) >> 3; t * 8 < end && t < MAP_TILES; t++) {
+				if (bare[t] && ((t + 1) * 8 >= end || bare[t + 1])) {
+					*limit[k] = t * 8;
+					break;
+				}
+			}
+		} else {
+			w->shown[k] = now[k] < w->shown[k] ? now[k] : w->shown[k];
+			for (int t = (w->shown[k] >> 3) - 1; t * 8 >= end && t >= 0; t--) {
+				if (bare[t] && (t * 8 <= end || bare[t - 1])) {
+					*limit[k] = (t + 1) * 8;
+					break;
+				}
+			}
+		}
+	}
+}
+
 static void studyRoom(DuoWide* w) {
 	int key[4] = {w->minX, w->maxX, w->minY, w->maxY};
 	if (memcmp(key, w->roomKey, sizeof(key)) || abs(w->camX - w->lastCamX) > 24 || abs(w->camY - w->lastCamY) > 24) {
 		memcpy(w->roomKey, key, sizeof(key));
-		memset(&w->roomEdge, 0, sizeof(w->roomEdge));
+		w->bareLooks = 2;
+		w->shown[0] = w->camX;
+		w->shown[1] = w->camX + 240;
+		w->shown[2] = w->camY;
+		w->shown[3] = w->camY + LINES;
 		memset(w->ownEdge, 0, sizeof(w->ownEdge));
 		memset(w->strayed, 0, sizeof(w->strayed));
 		w->studied = 0;
@@ -940,36 +1105,26 @@ static void studyRoom(DuoWide* w) {
 	w->lastCamX = w->camX;
 	w->lastCamY = w->camY;
 	uint16_t dispcnt = io(w, 0);
-	int ground = 0;
+	bool ground = false;
 	for (int bg = 1; bg < 4 && !w->own.shaking; bg++) { // what a shake uncovers says nothing about the room
 		const struct Layer* l = &w->layer[bg];
 		if (!(dispcnt & (0x100 << bg)) || !l->known) {
 			continue;
 		}
 		if (l->follows) {
-			if (!ground || (io(w, 0x08 + bg * 2) & 3) >= (io(w, 0x08 + ground * 2) & 3)) {
-				ground = bg;
-			}
+			ground = true;
 		} else {
 			learnEdges(w, bg, l->x - l->offX, l->y - l->offY, &w->ownEdge[bg]);
 		}
 	}
-	if (ground) {
-		learnEdges(w, ground, w->camX, w->camY, &w->roomEdge);
+	if (ground && w->bareLooks) {
+		// The map is complete before it can be seen. Later on the game may move parts of it, like the big lifts.
+		findBare(w);
+		w->bareLooks -= !w->blackFor;
+	} else if (!ground && !w->own.shaking) {
+		memset(w->bare, 0, sizeof(w->bare));
 	}
-	const struct Edges* e = &w->roomEdge;
-	if (e->known[0] && e->at[0] > w->minX) {
-		w->minX = e->at[0];
-	}
-	if (e->known[1] && e->at[1] < w->maxX) {
-		w->maxX = e->at[1];
-	}
-	if (e->known[2] && e->at[2] > w->minY) {
-		w->minY = e->at[2];
-	}
-	if (e->known[3] && e->at[3] < w->maxY) {
-		w->maxY = e->at[3];
-	}
+	stopAtBare(w);
 	// The room may still be loading or fading in: look again often at first. Later on, keep to it, as
 	// Psynergy effects tint the whole room.
 	if (w->studied > 180 || w->studied++ % 4) {
@@ -1016,6 +1171,7 @@ static void studyRoom(DuoWide* w) {
 }
 
 static void aimSprites(DuoWide* w);
+static void watchLocals(DuoWide* w, bool newRoom);
 
 static void setMargins(DuoWide* w, int left, int top) {
 	if (left == w->left && top == w->top && w->right == 2 * w->side - left && w->bottom == 2 * w->tall - top) {
@@ -1112,6 +1268,8 @@ static int withinOwn(const struct Edges* e, int first, int at) {
 	return at;
 }
 
+static const uint16_t* settingsFor(const DuoWide* w, int y);
+
 /** Text layer pixels for columns from..to of line y, into line[0...]. */
 static void textLine(const DuoWide* w, int bg, int y, int from, int to, uint16_t* line) {
 	const struct Layer* l = &w->layer[bg];
@@ -1122,6 +1280,30 @@ static void textLine(const DuoWide* w, int bg, int y, int from, int to, uint16_t
 	if ((bg == 0 && (y < 0 || y > 159)) || (room && !l->known)) {
 		memset(line, 0, (size_t) (to - from) * sizeof(*line));
 		return;
+	}
+	int waveX = 0;
+	int waveY = 0;
+	if (room && w->ripples >> bg & 1) {
+		// Beyond the real screen's lines, the waves run back again.
+		int line = y < 0 ? -y : (y >= LINES ? 2 * LINES - 1 - y : y);
+		const uint16_t* regs = w->lineRegs[!line && w->wildRipples ? 1 : line];
+		waveX = ((regs[(0x10 + bg * 4) >> 1] - l->x + 256) & 511) - 256;
+		waveY = ((regs[(0x12 + bg * 4) >> 1] - l->y + 256) & 511) - 256;
+		int most = l->follows ? 8 : 96;
+		if (abs(waveX) > most || abs(waveY) > most) {
+			waveX = 0;
+			waveY = 0;
+		}
+	}
+	bool loose = false; // this line of the layer shows its tilemap as it is, joined up with itself
+	if (room && w->splits >> bg & 1) {
+		const uint16_t* regs = settingsFor(w, y);
+		waveX = (regs[(0x10 + bg * 4) >> 1] - l->x) & 255;
+		waveY = (int8_t) (regs[(0x12 + bg * 4) >> 1] - l->y);
+		loose = waveX > 8 && waveX < 248;
+		if (!loose) {
+			waveX = (int8_t) waveX;
+		}
 	}
 	int lastTile = INT32_MIN;
 	int lastRow = INT32_MIN;
@@ -1142,8 +1324,8 @@ static void textLine(const DuoWide* w, int bg, int y, int from, int to, uint16_t
 				sideways = withinOwn(own, 0, l->x - l->offX + x) - (l->x - l->offX);
 				down = withinOwn(own, 2, l->y - l->offY + y) - (l->y - l->offY);
 			}
-			px = layerX(l, sideways);
-			py = layerY(l, down);
+			px = layerX(l, loose ? ((x + waveX + (l->x & 7)) & 255) - (l->x & 7) : sideways + waveX);
+			py = layerY(l, down + waveY);
 			if ((px >> 3) != lastTile || (py >> 3) != lastRow) {
 				lastTile = px >> 3;
 				lastRow = py >> 3;
@@ -1239,6 +1421,34 @@ static bool placedAbove(const DuoWide* w, int x, int y) {
 	return p && p->y < 0;
 }
 
+/** Snow is a crowd of small see-through sprites that all look the same. */
+static void findWeather(DuoWide* w) {
+	const uint16_t* oam = w->gba->video.oam.raw;
+	uint32_t looks[128];
+	int n = 0;
+	for (int i = 0; i < 128; i++) {
+		uint16_t a = oam[i * 4];
+		uint16_t b = oam[i * 4 + 1];
+		if ((a & 0x0F00) == 0x0400) {
+			looks[n++] = (uint32_t) (b >> 14) << 24 | (uint32_t) (a >> 8) << 16 | oam[i * 4 + 2];
+		}
+	}
+	for (int i = 0; i + FLAKES <= n; i++) {
+		int equal = 0;
+		for (int k = i; k < n; k++) {
+			equal += looks[k] == looks[i];
+		}
+		if (equal >= FLAKES) {
+			w->weather = looks[i];
+			w->weatherAt = w->gba->video.frameCounter;
+			return;
+		}
+	}
+	if (w->gba->video.frameCounter - w->weatherAt > 60) {
+		w->weather = 0;
+	}
+}
+
 /**
  * A sprite far above or below the real screen comes around on its other end, as the console sees only 8 bits
  * of y. Finds the lines where that can happen, so they can be drawn here instead.
@@ -1248,6 +1458,7 @@ static void findGhosts(DuoWide* w) {
 	const uint16_t* oam = w->gba->video.oam.raw;
 	w->ghostsUntil = 0;
 	w->ghostsFrom = LINES;
+	findWeather(w);
 	for (int i = 0; i < 128; i++) {
 		uint16_t a = oam[i * 4];
 		uint16_t b = oam[i * 4 + 1];
@@ -1270,19 +1481,35 @@ static void findGhosts(DuoWide* w) {
 }
 
 /** Fills in the sprite pixels for the columns from..to (exclusive) of line y. */
+/** True for one of the many equal sprites that make up falling snow. */
+static inline bool isWeather(const DuoWide* w, uint16_t a, uint16_t b, uint16_t c) {
+	return (a >> 8) == (w->weather >> 16 & 0xFF) && (b >> 14) == w->weather >> 24 && c == (w->weather & 0xFFFF);
+}
+
 static void objLine(const DuoWide* w, int y, int from, int to, struct ObjPixel* line) {
 	static const uint8_t W[3][4] = {{8, 16, 32, 64}, {16, 32, 32, 64}, {8, 8, 16, 32}};
 	static const uint8_t H[3][4] = {{8, 16, 32, 64}, {8, 8, 16, 32}, {16, 32, 32, 64}};
+	// Weather only fills the real screen: the same flakes again around it, the sides staggered so it doesn't show.
+	static const int16_t shiftX[COPIES] = {0, 0, 0, -200, -200, -200, 200, 200, 200};
+	static const int16_t shiftY[COPIES] = {0, -150, 150, -90, 60, 210, -210, -60, 90};
 	uint16_t dispcnt = io(w, 0);
 	const uint16_t* oam = w->gba->video.oam.raw;
 	bool linear = dispcnt & 0x40;
 	bool bitmap = (dispcnt & 7) >= 3;
-	for (int i = 0; i < 128; i++) {
+	int copies = w->weather && w->mode == 1 ? COPIES : 1;
+	for (int n = 0; n < 128 * copies; n++) {
+		int i = n / copies;
+		int copy = n % copies;
 		uint16_t a = oam[i * 4];
 		uint16_t b = oam[i * 4 + 1];
 		uint16_t c = oam[i * 4 + 2];
 		if (a == 0xC0 && b == 0xC0 && c == 0xC0) {
 			continue; // unused entry, parked just below the real screen
+		}
+		bool weather = copies > 1 && isWeather(w, a, b, c);
+		if (copy && !weather) {
+			n += copies - 1 - copy;
+			continue;
 		}
 		bool affine = a & 0x100;
 		int kind = (a >> 10) & 3;
@@ -1301,12 +1528,16 @@ static void objLine(const DuoWide* w, int y, int from, int to, struct ObjPixel* 
 		} else if (oy >= 160 + w->bottom || (oy > 128 && placedAbove(w, ox, oy))) {
 			oy -= 256;
 		}
+		if (ox >= 240 + w->right) {
+			ox -= 512;
+		}
+		if (copy) {
+			ox += shiftX[copy];
+			oy += shiftY[copy];
+		}
 		int row = y - oy;
 		if (row < 0 || row >= bh) {
 			continue;
-		}
-		if (ox >= 240 + w->right) {
-			ox -= 512;
 		}
 		if (ox >= to || ox + bw <= from) {
 			continue;
@@ -1367,6 +1598,7 @@ static void objLine(const DuoWide* w, int y, int from, int to, struct ObjPixel* 
 			o->set = true;
 			o->prio = (uint8_t) prio;
 			o->semi = kind == 1;
+			o->flake = weather;
 			o->color = w->gba->video.palette[256 + idx];
 		}
 	}
@@ -1591,8 +1823,8 @@ static void drawRow(DuoWide* w, int y, int scenery, int from, int to, const int3
 			out[x] = 0xFF000000; // beside the message area
 			continue;
 		}
-		if (pastRoom(w, x, y)) {
-			objs[i].set = false;
+		if (pastRoom(w, x, y) && !(objs[i].flake && w->remapped && !w->rowPast[i])) {
+			objs[i].set = false; // but snow falls beside the room as well
 		}
 		uint32_t c = compose(w, rows, order, prios, count, &objs[i], i, mask, 0);
 		if (loose && !w->full) {
@@ -1667,10 +1899,35 @@ static void judgeLayers(DuoWide* w) {
 	}
 }
 
+/** Sees which layers get a new position on every line, by a copy that the game set up to run at each line's end. */
+static void findRipples(DuoWide* w) {
+	const uint16_t* regs = w->gba->memory.io;
+	w->ripples = 0;
+	w->splits = 0;
+	w->hurried = false;
+	w->wildRipples = false;
+	for (int i = 0; i < 4; i++) {
+		const uint16_t* dma = &regs[(0xB0 + i * 12) >> 1];
+		uint16_t how = dma[5];
+		if ((how & 0xB200) != 0xA200) {
+			continue;
+		}
+		int from = dma[2];
+		int until = from + dma[4] * (how & 0x400 ? 4 : 2);
+		for (int bg = 1; bg < 4; bg++) {
+			if (from < 0x14 + bg * 4 && until > 0x10 + bg * 4) {
+				w->ripples |= 1 << bg;
+			}
+		}
+	}
+}
+
 /** Decides what kind of picture this frame is. Called on its first line. */
 static void startFrame(DuoWide* w) {
 	uint16_t dispcnt = io(w, 0);
 	w->mode = 0;
+	watchLocals(w, false);
+	findRipples(w);
 	if (!(dispcnt & 0x80)) {
 		if ((dispcnt & 7) == 0 && findRoom(w)) {
 			w->mode = 1;
@@ -1788,7 +2045,7 @@ static void finishFrame(DuoWide* w) {
 				continue;
 			}
 			int32_t aff[4][4] = {{0}};
-			w->regs = w->lineRegs[y < 0 ? 0 : 159];
+			w->regs = settingsFor(w, y);
 			if (w->mode == 2) {
 				mapLine(w, y, 2, aff[2]);
 				mapLine(w, y, 3, aff[3]);
@@ -2201,6 +2458,33 @@ static void settleFrame(DuoWide* w) {
 	showSoft(w, uniform);
 }
 
+/**
+ * A curtain that opens or closes can leave a sliver of a room for a frame in which the room isn't known yet, or not
+ * anymore. It would show up in another spot than the frames next to it, so leave it out.
+ */
+static void hideGlimpse(DuoWide* w) {
+	if (w->mode || w->plainFor > 8) {
+		return;
+	}
+	int lit = 0;
+	for (int y = 2; y < LINES; y += 4) {
+		const uint32_t* row = &w->out[(y + w->top) * (240 + 2 * w->side) + w->left];
+		for (int x = 2; x < 240; x += 4) {
+			lit += (row[x] & 0xE0E0E0) != 0;
+		}
+	}
+	if (lit && lit < (LINES / 4) * (240 / 4) / 8) {
+		for (int i = 0; i < (240 + 2 * w->side) * (LINES + 2 * w->tall); i++) {
+			w->out[i] = 0xFF000000;
+		}
+	}
+}
+
+/** True where the real screen's own picture isn't good enough. */
+static bool drawsMiddle(const DuoWide* w, int y) {
+	return y < w->ghostsUntil || y >= w->ghostsFrom || (!y && w->wildRipples && w->mode == 1);
+}
+
 static void drawLine(struct GBAVideoRenderer* renderer, int y) {
 	DuoWide* w = s_wide;
 	if (!w || w->renderer != renderer) {
@@ -2228,6 +2512,9 @@ static void drawLine(struct GBAVideoRenderer* renderer, int y) {
 		measureSeam(w, 1, y, aff[1]);
 		measureSeam(w, 2, y, aff[2]);
 	}
+	if (y == 0 && w->mode == 1 && w->splits) {
+		w->regs = w->lineRegs[1];
+	}
 	const int32_t (*lines)[4] = (const int32_t (*)[4]) aff;
 	// The circle isn't complete yet, but its middle stays where it was.
 	w->light = w->mode == 1 && w->lastLightX ? w->lineRegs[y] : NULL;
@@ -2236,7 +2523,7 @@ static void drawLine(struct GBAVideoRenderer* renderer, int y) {
 		// Battle layers swap jobs from one frame to the next, so wait until the whole frame is known.
 	} else if (!w->mode) {
 		blackRow(w, y);
-	} else if (w->full || (y < w->ghostsUntil || y >= w->ghostsFrom)) {
+	} else if (w->full || drawsMiddle(w, y)) {
 		drawRow(w, y, y, -w->left, 240 + w->right, lines, -1);
 	} else {
 		drawRow(w, y, y, -w->left, 0, lines, -1);
@@ -2244,7 +2531,7 @@ static void drawLine(struct GBAVideoRenderer* renderer, int y) {
 	}
 	w->light = NULL;
 	uint32_t* middle = &w->out[(y + w->top) * (240 + 2 * w->side) + w->left];
-	if (!w->mode || (!w->full && !(y < w->ghostsUntil || y >= w->ghostsFrom))) {
+	if (!w->mode || (!w->full && !drawsMiddle(w, y))) {
 		memcpy(middle, &sw->outputBuffer[sw->outputBufferStride * y], 240 * sizeof(uint32_t));
 	}
 	if (y == LINES - 1) {
@@ -2268,6 +2555,7 @@ static void drawLine(struct GBAVideoRenderer* renderer, int y) {
 		}
 		if (!w->full) {
 			settleFrame(w);
+			hideGlimpse(w);
 		}
 		w->regs = w->gba->memory.io;
 	}
@@ -2446,6 +2734,340 @@ static void placeOther(DuoWide* w, struct ARMCore* cpu, int i) {
 	}
 }
 
+// ---------------------------------------------------------------- code that belongs to an area
+
+/*
+ * Many areas bring their own code for things only they have: floating platforms, spouts, crystals. It works out
+ * where each one is on the screen, skips it if that's outside, and cuts the position to the 9 and 8 bits the console
+ * takes. That last step is easy to recognize, so the checks are found by following the numbers that lead to it.
+ */
+
+/** What a register holds: a known number, or something unknown plus a known number. */
+struct Known {
+	uint32_t from; // 0 = nothing else, just the number
+	int32_t plus;
+};
+
+struct Compared {
+	uint32_t off;
+	struct Known left, right;
+};
+
+struct Trace {
+	struct Compared compared[TRACE];
+	int count;
+	uint32_t mask;      // what the last instruction cut a number to, or 0
+	int reg;
+	struct Known value; // that number before
+};
+
+static void set16(DuoWide* w, uint32_t off, uint16_t value) {
+	uint8_t* p = (uint8_t*) w->gba->memory.wram + off;
+	p[0] = (uint8_t) value;
+	p[1] = (uint8_t) (value >> 8);
+}
+
+/** Follows the numbers through the instructions from..last. */
+static void traceNumbers(const DuoWide* w, uint32_t from, uint32_t last, struct Trace* t) {
+	struct Known r[16];
+	uint32_t next = 1; // names for unknown things
+	for (int i = 0; i < 16; i++) {
+		r[i].from = next++;
+		r[i].plus = 0;
+	}
+	t->count = 0;
+	t->mask = 0;
+	for (uint32_t at = from; at <= last; at += 2) {
+		uint16_t op = ew16(w, at);
+		int d = op & 7;
+		int s = (op >> 3) & 7;
+		int m = (op >> 8) & 7;
+		int imm = op & 0xFF;
+		struct Known fresh = {next++, 0};
+		t->mask = 0;
+		if ((op & 0xF800) == 0x4800) {
+			uint32_t pool = ((at + 4) & ~3u) + (uint32_t) imm * 4;
+			r[m].from = 0;
+			r[m].plus = (int32_t) ew32(w, pool);
+		} else if ((op & 0xFC00) == 0x1C00) { // small number added or taken
+			int32_t n = (op >> 6) & 7;
+			r[d].from = r[s].from;
+			r[d].plus = r[s].plus + (op & 0x200 ? -n : n);
+		} else if ((op & 0xFC00) == 0x1800) {
+			struct Known a = r[s];
+			struct Known b = r[(op >> 6) & 7];
+			bool minus = op & 0x200;
+			if (!b.from) {
+				r[d].from = a.from;
+				r[d].plus = (int32_t) ((uint32_t) a.plus + (uint32_t) (minus ? -b.plus : b.plus));
+			} else if (!a.from && !minus) {
+				r[d].from = b.from;
+				r[d].plus = (int32_t) ((uint32_t) a.plus + (uint32_t) b.plus);
+			} else {
+				r[d] = fresh;
+			}
+		} else if ((op & 0xE000) == 0) { // shifts
+			int n = (op >> 6) & 31;
+			if (!r[s].from) {
+				uint32_t v = (uint32_t) r[s].plus;
+				r[d].from = 0;
+				r[d].plus = (int32_t) ((op & 0xF800) == 0 ? v << n : v >> n);
+			} else {
+				r[d] = fresh;
+			}
+		} else if ((op & 0xF800) == 0x2000) {
+			r[m].from = 0;
+			r[m].plus = imm;
+		} else if ((op & 0xF800) == 0x2800) {
+			struct Known number = {0, imm};
+			t->compared[t->count].off = at;
+			t->compared[t->count].left = r[m];
+			t->compared[t->count++].right = number;
+		} else if ((op & 0xF000) == 0x3000) {
+			r[m].plus = (int32_t) ((uint32_t) r[m].plus + (uint32_t) (op & 0x800 ? -imm : imm));
+		} else if ((op & 0xFC00) == 0x4000) {
+			int what = (op >> 6) & 15;
+			if (what == 0) { // and
+				bool other = !r[s].from && (r[s].plus == 0xFF || r[s].plus == 0x1FF);
+				if (other || (!r[d].from && (r[d].plus == 0xFF || r[d].plus == 0x1FF))) {
+					t->mask = (uint32_t) (other ? r[s].plus : r[d].plus);
+					t->reg = other ? d : s;
+					t->value = other ? r[d] : r[s];
+				}
+				r[d] = fresh;
+			} else if (what == 9) { // negative
+				if (r[s].from) {
+					r[d] = fresh;
+				} else {
+					r[d].from = 0;
+					r[d].plus = -r[s].plus;
+				}
+			} else if (what == 10) {
+				t->compared[t->count].off = at;
+				t->compared[t->count].left = r[d];
+				t->compared[t->count++].right = r[s];
+			} else if (what != 8 && what != 11) {
+				r[d] = fresh;
+			}
+		} else if ((op & 0xFC00) == 0x4400) { // any of the 16 registers
+			int to = d | ((op >> 4) & 8);
+			struct Known a = r[(op >> 3) & 15];
+			if (((op >> 8) & 3) == 2) {
+				r[to] = a;
+			} else if (((op >> 8) & 3) == 0) {
+				if (a.from) {
+					r[to] = fresh;
+				} else {
+					r[to].plus = (int32_t) ((uint32_t) r[to].plus + (uint32_t) a.plus);
+				}
+			} else if (((op >> 8) & 3) == 1) {
+				t->compared[t->count].off = at;
+				t->compared[t->count].left = r[to];
+				t->compared[t->count++].right = a;
+			}
+		} else if ((op & 0xF000) == 0x5000) {
+			if ((op & 0x0E00) >= 0x0600) {
+				r[d] = fresh;
+			}
+		} else if ((op & 0xF000) == 0x6000 || (op & 0xF000) == 0x7000 || (op & 0xF000) == 0x8000) {
+			if (op & 0x800) {
+				r[d] = fresh;
+			}
+		} else if ((op & 0xF800) == 0x9800 || (op & 0xF000) == 0xA000) {
+			r[m] = fresh;
+		} else if ((op & 0xF800) == 0xC800 || (op & 0xFE00) == 0xBC00) {
+			for (int i = 0; i < 8; i++) {
+				if (op >> i & 1) {
+					r[i].from = next++;
+					r[i].plus = 0;
+				}
+			}
+		} else if ((op & 0xF800) == 0xF800) { // calls leave the first four registers with anything
+			for (int i = 0; i < 4; i++) {
+				r[i].from = next++;
+				r[i].plus = 0;
+			}
+		}
+	}
+}
+
+/** Puts the area's own instructions back. */
+static void restoreLocals(DuoWide* w) {
+	for (int i = 0; i < w->localCount; i++) {
+		if (ew16(w, w->locals[i].off) == (0xBE00 | SPRITE_MARK)) {
+			set16(w, w->locals[i].off, w->locals[i].op);
+		}
+	}
+}
+
+static void applyLocals(DuoWide* w) {
+	for (int i = 0; i < w->localCount; i++) {
+		set16(w, w->locals[i].off, 0xBE00 | SPRITE_MARK);
+	}
+}
+
+/** Finds the routine that switches a layer over at a certain line, which begins with "is this line before that one?" */
+static void findSplit(DuoWide* w) {
+	static const uint16_t start[] = {0xB500, 0x2380, 0x04DB, 0x3306, 0x881A, 0x4B00, 0x681B, 0x429A};
+	w->splitAt = 0;
+	for (uint32_t at = LOCAL_FROM; at < LOCAL_TO; at += 2) {
+		unsigned i = 0;
+		while (i < 8 && (i == 5 ? ew16(w, at + 10) & 0xFF00 : ew16(w, at + i * 2)) == start[i]) {
+			i++;
+		}
+		if (i == 8) {
+			uint32_t where = ew32(w, ((at + 14) & ~3u) + (ew16(w, at + 10) & 0xFF) * 4);
+			w->splitAt = where >> 18 == 0x02000000 >> 18 ? where & (EWRAM_SIZE - 1) & ~3u : 0;
+			return;
+		}
+	}
+}
+
+/** The line whose settings fit a row above or below the real screen. */
+static const uint16_t* settingsFor(const DuoWide* w, int y) {
+	if (w->mode == 1 && w->splits) {
+		int last = w->splitAt ? (int32_t) ew32(w, w->splitAt) : LINES;
+		// Past the screen's end the lower part's settings are still there when the next picture begins.
+		return w->lineRegs[y < 1 ? 1 : (y < LINES ? y : (last >= LINES - 1 && y > last ? 0 : LINES - 1))];
+	}
+	return w->lineRegs[y < 0 ? 0 : (y < LINES ? y : LINES - 1)];
+}
+
+/** Finds where the area's code draws sprites of its own. */
+static void findLocals(DuoWide* w) {
+	restoreLocals(w);
+	w->localCount = 0;
+	findSplit(w);
+	uint32_t cutX = 0; // the last place where an x was cut to 9 bits
+	int regX = 0;
+	struct Trace t;
+	for (uint32_t at = LOCAL_FROM + TRACE * 2; at < LOCAL_TO; at += 2) {
+		if ((ew16(w, at) & 0xFFC0) != 0x4000) {
+			continue;
+		}
+		traceNumbers(w, at - TRACE * 2 + 2, at, &t);
+		if (t.mask == 0x1FF) {
+			cutX = at;
+			regX = t.reg;
+			continue;
+		}
+		if (t.mask != 0xFF || !cutX || at - cutX > 24 || w->localCount + 8 > MAX_LOCALS) {
+			continue;
+		}
+		// Look again up to x, from the same place, so that both use the same names.
+		struct Trace x;
+		traceNumbers(w, at - TRACE * 2 + 2, cutX, &x);
+		if (x.mask != 0x1FF) {
+			continue;
+		}
+		for (int i = 0; i < t.count && w->localCount < MAX_LOCALS - 1; i++) {
+			const struct Compared* c = &t.compared[i];
+			uint16_t branch = ew16(w, c->off + 2);
+			int cond = (branch >> 8) & 15;
+			bool isX = c->left.from && c->left.from == x.value.from;
+			bool isY = c->left.from && c->left.from == t.value.from;
+			if (branch >> 12 != 0xD || cond < 8 || cond > 13 || (!isX && !isY) || c->right.from) {
+				continue;
+			}
+			uint32_t target = c->off + 6 + (uint32_t) (int8_t) (branch & 0xFF) * 2;
+			w->locals[w->localCount].off = c->off;
+			w->locals[w->localCount].op = ew16(w, c->off);
+			w->locals[w->localCount].cond = (uint8_t) cond;
+			w->locals[w->localCount].hides = target > at || target < c->off;
+			w->locals[w->localCount].check = true;
+			w->locals[w->localCount].down = isY;
+			w->locals[w->localCount].off0 = c->left.plus - (isY ? t.value.plus : x.value.plus);
+			w->locals[w->localCount++].limit = c->right.plus;
+		}
+		w->locals[w->localCount].off = at;
+		w->locals[w->localCount].op = ew16(w, at);
+		w->locals[w->localCount].check = false;
+		w->locals[w->localCount].down = true;
+		w->locals[w->localCount++].regX = (uint8_t) regX;
+	}
+	applyLocals(w);
+}
+
+/** Keeps up with the area's code: the game loads it anew with every room. */
+static void watchLocals(DuoWide* w, bool newRoom) {
+	if (!w->side) {
+		return;
+	}
+	bool lost = false;
+	for (int i = 0; i < w->localCount && !lost; i++) {
+		lost = ew16(w, w->locals[i].off) != (0xBE00 | SPRITE_MARK);
+	}
+	if (lost || newRoom) {
+		w->localScans = 3;
+		w->localWait = 1;
+	}
+	if (w->localScans && --w->localWait <= 0) {
+		findLocals(w);
+		w->localScans--;
+		w->localWait = 20;
+	}
+}
+
+/** Stands in for one of those instructions. */
+static void placeLocal(DuoWide* w, struct ARMCore* cpu, int i) {
+	int32_t* r = cpu->gprs;
+	uint16_t op = w->locals[i].op;
+	if (!w->locals[i].check) { // "ands y, #0xFF"
+		int y = op & 7;
+		int from = r[y] == 0xFF && r[(op >> 3) & 7] != 0xFF ? (op >> 3) & 7 : y;
+		remember(w, r[w->locals[i].regX], r[from]);
+		r[y] &= r[(op >> 3) & 7];
+		cpu->cpsr.n = 0;
+		cpu->cpsr.z = !r[y];
+		return;
+	}
+	int left = (op & 0xF800) == 0x2800 ? (op >> 8) & 7 : ((op & 0xFF00) == 0x4500 ? (op & 7) | ((op >> 4) & 8) : op & 7);
+	int at = r[left] - w->locals[i].off0;
+	int limit = w->locals[i].limit - w->locals[i].off0;
+	int before = w->locals[i].down ? w->top : w->left;
+	int size = w->locals[i].down ? LINES + w->bottom : 240 + w->right;
+	int cond = w->locals[i].cond;
+	bool hidden;
+	if (cond == 8 || cond == 9) {
+		hidden = at < -w->locals[i].off0 - before || at >= size; // one check for both ends
+	} else if (limit > 32) {
+		hidden = at >= size;
+	} else {
+		// "at most" and "more than" hide the limit itself as well.
+		hidden = at < limit + (cond == 12 || cond == 13 ? 1 : 0) - before;
+	}
+	bool taken = hidden == w->locals[i].hides;
+	switch (cond) {
+	case 8: // higher
+		cpu->cpsr.c = taken;
+		break;
+	case 9: // lower or same
+		cpu->cpsr.c = !taken;
+		break;
+	case 10: // at least
+	case 12: // more than
+		cpu->cpsr.n = !taken;
+		break;
+	default: // less than; at most
+		cpu->cpsr.n = taken;
+		break;
+	}
+	cpu->cpsr.z = 0;
+	cpu->cpsr.v = 0;
+}
+
+void wide_before_save(DuoWide* w) {
+	if (w) {
+		restoreLocals(w);
+	}
+}
+
+void wide_after_save(DuoWide* w) {
+	if (w) {
+		applyLocals(w);
+	}
+}
+
 /**
  * Stands in for the game's "y > 159: skip this sprite", whose branch comes next. Checks against the bigger
  * picture on all sides, and remembers the position.
@@ -2458,7 +3080,17 @@ static void placeSprite(struct ARMCore* cpu, int immediate) {
 		}
 		return;
 	}
-	uint32_t at = (cpu->gprs[ARM_PC] - 4) & 0x1FFFFFF;
+	uint32_t pc = (uint32_t) cpu->gprs[ARM_PC] - 4;
+	if (pc >> 24 == 2) {
+		for (int i = 0; i < w->localCount; i++) {
+			if (w->locals[i].off == (pc & (EWRAM_SIZE - 1))) {
+				placeLocal(w, cpu, i);
+				return;
+			}
+		}
+		return;
+	}
+	uint32_t at = pc & 0x1FFFFFF;
 	for (int i = 0; i < w->siteCount; i++) {
 		int x, y;
 		if (w->sites[i].kind >= 6 && w->sites[i].off == at) {
@@ -2653,6 +3285,7 @@ void wide_close(DuoWide* w) {
 	if (!w) {
 		return;
 	}
+	restoreLocals(w);
 	w->renderer->drawScanline = w->draw;
 	w->gba->cpu->irqh.bkpt16 = w->breakpoint;
 	if (w->world.helper) {
@@ -2674,6 +3307,7 @@ void wide_set_size(DuoWide* w, int side, int tall) {
 	if (side == w->side && tall == w->tall) {
 		return;
 	}
+	restoreLocals(w);
 	w->side = side;
 	w->tall = tall;
 	memset(w->out, 0, sizeof(w->out));
@@ -2703,6 +3337,9 @@ void wide_forget(DuoWide* w) {
 	if (!w) {
 		return;
 	}
+	w->localCount = 0; // the memory they were in is another now
+	w->localScans = 3;
+	w->localWait = 1;
 	w->structAt = 0;
 	w->rescanIn = 0;
 	w->scanAt = 0;
