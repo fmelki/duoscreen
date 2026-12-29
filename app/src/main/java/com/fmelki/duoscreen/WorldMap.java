@@ -10,9 +10,14 @@ final class WorldMap {
     static final int VIEW_H = 270;
     /** The part of the world picture the seas and continents fill. Side areas are stored outside it. */
     static final int LEFT = 280;
-    static final int TOP = 112;
+    static final int TOP = 124;
     static final int RIGHT = 974;
     static final int BOTTOM = 860;
+    /** Where spots without a climate are still sea around the main map, in cells of 16x16 map pixels. */
+    private static final int SEA_LEFT = 140;
+    private static final int SEA_RIGHT = 440;
+    private static final int SEA_TOP = 110;
+    private static final int SEA_BOTTOM = 390;
     static final int OUTSIDE_COLOR = 0xFF10204A;
     /** Which area the game is in; it keeps its world value during battles and menus. */
     private static final int AREA = 0x0200043A;
@@ -128,7 +133,15 @@ final class WorldMap {
             row = -1;
             int[] done = world; // finished: a new map gets a new array
             Thread finish = new Thread(() -> {
-                tidyEdges(done);
+                boolean told = false;
+                for (int i = 0; i < done.length && !told; i++) {
+                    told = done[i] >>> 24 != 0xFF;
+                }
+                if (told) {
+                    leaveOutFiller(done);
+                } else {
+                    tidyEdges(done);
+                }
                 tidied = done;
                 host.drawn(done);
             }, "duoscreen-map");
@@ -180,7 +193,63 @@ final class WorldMap {
         }
     }
 
-    /** Beyond the edge of the world is empty space and speckled near-white filler. Shows both as plain dark. */
+    /**
+     * Shows what lies beyond the edge of the world as plain dark. The top byte of each pixel tells what's there: 1 = the
+     * filler around the world, 2 = a spot without a climate, which is mostly left-over space.
+     */
+    private static void leaveOutFiller(int[] world) {
+        int n = SIZE / 2; // one square for each cell of the map
+        boolean[] out = new boolean[n * n];
+        int[] todo = new int[n * n];
+        int count = 0;
+        for (int i = 0; i < n; i++) {
+            for (int at : new int[] {i, (n - 1) * n + i, i * n, i * n + n - 1}) {
+                if (!out[at] && beyond(world, at)) {
+                    out[at] = true;
+                    todo[count++] = at;
+                }
+            }
+        }
+        while (count > 0) {
+            int at = todo[--count];
+            for (int k = 0; k < 4; k++) {
+                int x = at % n + (k == 0 ? 1 : k == 1 ? -1 : 0);
+                int y = at / n + (k == 2 ? 1 : k == 3 ? -1 : 0);
+                if (x >= 0 && y >= 0 && x < n && y < n && !out[y * n + x] && beyond(world, y * n + x)) {
+                    out[y * n + x] = true;
+                    todo[count++] = y * n + x;
+                }
+            }
+        }
+        // Loose threads along the seams of the filler
+        for (int pass = 0; pass < 2; pass++) {
+            boolean[] before = out.clone();
+            for (int y = 1; y < n - 1; y++) {
+                for (int x = 1; x < n - 1; x++) {
+                    int around = 0;
+                    for (int k = 0; k < 9; k++) {
+                        around += before[(y + k / 3 - 1) * n + x + k % 3 - 1] ? 1 : 0;
+                    }
+                    out[y * n + x] |= around >= 6;
+                }
+            }
+        }
+        for (int i = 0; i < world.length; i++) {
+            world[i] = out[(i / SIZE / 2) * n + i % SIZE / 2] ? OUTSIDE_COLOR : world[i] | 0xFF000000;
+        }
+    }
+
+    private static boolean beyond(int[] world, int square) {
+        int n = SIZE / 2;
+        int x = square % n;
+        int y = square / n;
+        int kind = world[(y * SIZE + x) * 2] >>> 24;
+        // The game's data also holds a piece of an unfinished map, up in the corner.
+        return kind == 1 || kind == 2 && !(x > SEA_LEFT && x < SEA_RIGHT && y > SEA_TOP && y < SEA_BOTTOM)
+                || x < n / 2 && y < SEA_TOP;
+    }
+
+    /** The same for games that don't tell: there it's empty space and speckled near-white filler. */
     private static void tidyEdges(int[] world) {
         int n = SIZE / 2; // works on 2x2 squares
         int[] sums = new int[(n + 1) * (n + 1)]; // how many squares above and to the left are empty or filler

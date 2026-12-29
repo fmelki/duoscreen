@@ -62,6 +62,10 @@ struct Layer {
 
 #define CHUNKS 128
 #define CHUNK_CELLS 256
+#define CLIMATES 4
+#define FILLER 0x33C        // the first of four cells that fill the space beyond the world's edge
+#define CLIMATE_COLORS 224
+#define CLIMATE_FILES 5      // the colours and four pieces of 128 tiles
 
 /** World map pieces (256x256 pixels) unpacked from the ROM, for the parts the console hasn't loaded. */
 struct World {
@@ -74,6 +78,14 @@ struct World {
 	uint32_t used[CHUNKS];
 	uint32_t cells[CHUNKS][CHUNK_CELLS];
 	uint32_t clock;
+	// The world's four climates (0 = temperate, 1 = polar, 2 = the outer seas, 3 = the far north), each with its own
+	// colours and tiles. The game only has the one around the party at hand.
+	uint32_t climateList;  // where the ROM lists their files, 0 = this game hasn't got them
+	uint32_t climateFiles; // the ROM's list of all files
+	uint32_t climateColors, climateTiles; // the routines that unpack them
+	int climateStep;       // files unpacked so far
+	uint16_t colors[CLIMATES][CLIMATE_COLORS];
+	uint8_t tiles[CLIMATES][0x8000];
 	struct mCore* helper; // a second, silent console that runs the unpacking routine
 };
 
@@ -711,6 +723,48 @@ static uint32_t callTarget(const struct GBA* gba, uint32_t off) {
 	return off + 4 + jump;
 }
 
+/** The routine that one of the ROM's unpackers copies to fast memory, or 0. */
+static uint32_t copiedRoutine(const struct GBA* gba, uint32_t unpacker) {
+	if (!unpacker || unpacker + 0x4C > 0x100000 || (rom16(gba, unpacker + 0x22) >> 11) != 9) {
+		return 0;
+	}
+	uint32_t routine = rom32(gba, ((unpacker + 0x22 + 4) & ~3u) + (rom16(gba, unpacker + 0x22) & 0xFF) * 4);
+	return routine >> 24 == 8 && !(routine & 3) ? routine : 0;
+}
+
+/** Finds where the game loads the climate of a spot: it divides a number of the map cell by ten and picks from a list. */
+static void findClimates(DuoWide* w) {
+	static const uint16_t code[] = {
+		0x682B, 0x210A, 0x009B, 0x0E98, 0, 0, 0x2303, 0x2803, 0xD009, 0x2803, 0xDC03, 0x2302, 0x2802, 0xD004, 0xE002,
+		0x2301, 0x2804, 0xD000, 0x2300, 0x00DE, 0x18F6, 0, 0x00B6, 0x18F6,
+	};
+	const unsigned count = sizeof(code) / sizeof(*code);
+	struct World* m = &w->world;
+	const struct GBA* gba = w->gba;
+	for (uint32_t off = 0; off < 0xFFF00; off += 2) {
+		unsigned i = 0;
+		while (i < count && (!code[i] || rom16(gba, off + i * 2) == code[i])) {
+			i++;
+		}
+		if (i < count) {
+			continue;
+		}
+		uint32_t file = callTarget(gba, off + 0x44);
+		if (!file || file > 0xFFF00 || rom16(gba, off + 0x2A) >> 8 != 0x4B || rom16(gba, file) >> 8 != 0x4B) {
+			return;
+		}
+		uint32_t list = rom32(gba, ((off + 0x2A + 4) & ~3u) + (rom16(gba, off + 0x2A) & 0xFF) * 4);
+		m->climateFiles = rom32(gba, ((file + 4) & ~3u) + (rom16(gba, file) & 0xFF) * 4);
+		m->climateColors = copiedRoutine(gba, callTarget(gba, off + 0x4A));
+		m->climateTiles = copiedRoutine(gba, callTarget(gba, off + 0x76));
+		if (m->climateColors && m->climateTiles && list >> 24 == 8 && m->climateFiles >> 25 == 4
+				&& (list & 0x1FFFFFF) + 0x100 < gba->memory.romSize) {
+			m->climateList = list;
+		}
+		return;
+	}
+}
+
 /**
  * The console holds a 512x512 piece of the world map, four 256x256 chunks. Finds the game's chunk loader in
  * the ROM, which tells where the list of chunks is and which routine unpacks one.
@@ -747,6 +801,7 @@ static void findWorldLoader(DuoWide* w) {
 		}
 		m->pointerAt = 0x03000000 + ((rom16(gba, off + 22) >> 6) & 31) * 4;
 		m->unpack = routine;
+		findClimates(w);
 		return;
 	}
 }
@@ -802,8 +857,8 @@ static void readWorld(DuoWide* w, const int32_t aff[4]) {
 	m->ready = true;
 }
 
-/** Runs the game's unpacking routine for one chunk on the helper console. */
-static bool unpackChunk(DuoWide* w, uint32_t source, uint32_t* cells) {
+/** Runs one of the game's unpacking routines on the helper console. */
+static bool unpackWith(DuoWide* w, uint32_t routine, uint32_t source, void* out, size_t size) {
 	struct World* m = &w->world;
 	if (!m->helper) {
 		m->helper = w->openHelper ? w->openHelper(w->openWith) : NULL;
@@ -816,23 +871,58 @@ static bool unpackChunk(DuoWide* w, uint32_t source, uint32_t* cells) {
 	struct ARMCore* cpu = gba->cpu;
 	const uint32_t stop = 0x03007F00;
 	m->helper->reset(m->helper);
-	memset((uint8_t*) gba->memory.wram, 0, 0x1000);
+	memset((uint8_t*) gba->memory.wram, 0, 0x3000);
 	((uint32_t*) gba->memory.iwram)[(stop & 0x7FFF) >> 2] = 0xEAFFFFFE; // wait here when done
 	cpu->cpsr.i = 1;
 	cpu->gprs[0] = source;
 	cpu->gprs[1] = 0x02000000;
 	cpu->gprs[ARM_SP] = 0x03007E00;
 	cpu->gprs[ARM_LR] = stop;
-	cpu->gprs[ARM_PC] = m->unpack;
+	cpu->gprs[ARM_PC] = routine;
 	ARMWritePC(cpu);
-	for (int i = 0; i < 400000; i++) {
+	for (int i = 0; i < 1500000; i++) {
 		if (cpu->gprs[ARM_PC] == stop + 4 && cpu->executionMode == MODE_ARM) {
-			memcpy(cells, gba->memory.wram, CHUNK_CELLS * sizeof(uint32_t));
+			memcpy(out, gba->memory.wram, size);
 			return true;
 		}
 		ARMRun(cpu);
 	}
 	return false;
+}
+
+static bool unpackChunk(DuoWide* w, uint32_t source, uint32_t* cells) {
+	return unpackWith(w, w->world.unpack, source, cells, CHUNK_CELLS * sizeof(uint32_t));
+}
+
+/** Unpacks one more file of the climates, so that no frame takes long. True when there's nothing left to do. */
+static bool climatesReady(DuoWide* w) {
+	struct World* m = &w->world;
+	if (!m->climateList || m->climateStep == CLIMATES * CLIMATE_FILES) {
+		return true;
+	}
+	int climate = m->climateStep / CLIMATE_FILES;
+	int part = m->climateStep % CLIMATE_FILES;
+	// Each has a list of nine files: the colours, one for other uses, then the tiles.
+	uint32_t number = rom32(w->gba, (m->climateList & 0x1FFFFFF) + (uint32_t) (climate * 9 + (part ? part + 2 : 0)) * 4);
+	uint32_t entry = (m->climateFiles & 0x1FFFFFF) + number * 4;
+	uint32_t source = number < 0x4000 && entry + 4 <= w->gba->memory.romSize ? rom32(w->gba, entry) : 0;
+	bool done = source >> 25 == 4 && (part
+			? unpackWith(w, m->climateTiles, source, m->tiles[climate] + (part - 1) * 0x2000, 0x2000)
+			: unpackWith(w, m->climateColors, source, m->colors[climate], sizeof(m->colors[climate])));
+	if (!done) {
+		m->climateList = 0; // then the colours on the screen have to do
+		return true;
+	}
+	return ++m->climateStep == CLIMATES * CLIMATE_FILES;
+}
+
+/** Which climate a cell of the ground has, y cells from the top of the map. */
+static int climateOf(uint32_t cell, int y) {
+	int zone = (int) (cell >> 24 & 63) / 10;
+	if (!(cell >> 24 & 63) && (y < 124 || y >= 350)) {
+		return 1; // the far north and south have spots without one
+	}
+	return zone == 4 ? 1 : (zone == 2 || zone == 3 ? zone : 0);
 }
 
 /** The 16x16 cells of one world chunk, unpacked if needed. NULL if it can't be had. */
@@ -2593,16 +2683,27 @@ bool wide_world_state(DuoWide* w, int32_t out[4]) {
 	return true;
 }
 
+/** One dot of a tile of layer 3 (the ground) or 2 as it looks in a climate, or as it looks on the screen if that's -1. */
+static uint16_t climateDot(const DuoWide* w, int climate, int bg, uint32_t tile, int dot) {
+	const struct World* m = &w->world;
+	if (climate < 0) {
+		uint32_t base = ((io(w, 0x08 + bg * 2) >> 2) & 3) * 0x4000;
+		int idx = vr8(w, (base + tile * 64 + dot) & 0xFFFF);
+		return idx ? w->gba->video.palette[idx] | SOLID : 0;
+	}
+	int idx = m->tiles[climate][(bg == 2 ? 0x4000 : 0) + tile * 64 + dot];
+	return !idx ? 0 : ((idx < CLIMATE_COLORS ? m->colors[climate][idx] : w->gba->video.palette[idx]) | SOLID);
+}
+
 /** The average colour of each of a layer's 256 tiles, and how much of the tile is filled (0-64). */
-static void averageTiles(const DuoWide* w, uint16_t cnt, uint32_t* color, uint8_t* filled) {
-	uint32_t base = ((cnt >> 2) & 3) * 0x4000;
+static void averageTiles(const DuoWide* w, int climate, int bg, uint32_t* color, uint8_t* filled) {
 	for (int t = 0; t < 256; t++) {
 		uint32_t sum[3] = {0, 0, 0};
 		int n = 0;
 		for (int i = 0; i < 64; i++) {
-			int idx = vr8(w, (base + t * 64 + i) & 0xFFFF);
-			if (idx) {
-				uint32_t c = mColorFrom555(w->gba->video.palette[idx] & 0x7FFF);
+			uint16_t dot = climateDot(w, climate, bg, t, i);
+			if (dot) {
+				uint32_t c = mColorFrom555(dot & 0x7FFF);
 				sum[0] += c & 0xFF;
 				sum[1] += (c >> 8) & 0xFF;
 				sum[2] += (c >> 16) & 0xFF;
@@ -2614,39 +2715,60 @@ static void averageTiles(const DuoWide* w, uint16_t cnt, uint32_t* color, uint8_
 	}
 }
 
+/** Unpacks a chunk without keeping it: the whole world would push out the ones around the party. */
+static bool chunkOnce(DuoWide* w, int layer, int cx, int cy, uint32_t* cells) {
+	const struct World* m = &w->world;
+	uint32_t entry = (m->table & 0x1FFFFFF) + ((uint32_t) chunkAt(w, cx, cy) + (uint32_t) layer * 0x400) * 4;
+	uint32_t offset = entry + 4 <= w->gba->memory.romSize ? rom32(w->gba, entry) : 0;
+	memset(cells, 0, CHUNK_CELLS * sizeof(*cells));
+	return !offset || unpackChunk(w, m->table + offset, cells);
+}
+
 bool wide_world_row(DuoWide* w, int cy, uint32_t* out) {
 	struct World* m = &w->world;
 	w->regs = w->gba->memory.io;
-	if ((io(w, 0) & 0x87) != 2 || !m->ready) {
+	if ((io(w, 0) & 0x87) != 2 || !m->ready || !climatesReady(w)) {
 		return false;
 	}
 	static const int bgs[2] = {3, 2}; // ground, then what stands on it
+	uint32_t ground[32][CHUNK_CELLS];
 	uint32_t cells[CHUNK_CELLS];
+	for (int cx = 0; cx < 32; cx++) {
+		if (!chunkOnce(w, 0, cx, cy, ground[cx])) {
+			return false;
+		}
+	}
+	int climates = m->climateList ? CLIMATES : 1;
 	for (int k = 0; k < 2; k++) {
-		uint16_t cnt = io(w, 0x08 + bgs[k] * 2);
-		int layer = (((cnt >> 8) & 31) - 8) >> 1;
-		uint32_t color[256];
-		uint8_t filled[256];
-		averageTiles(w, cnt, color, filled);
+		uint32_t color[CLIMATES][256];
+		uint8_t filled[CLIMATES][256];
+		for (int i = 0; i < climates; i++) {
+			averageTiles(w, m->climateList ? i : -1, bgs[k], color[i], filled[i]);
+		}
 		for (int cx = 0; cx < 32; cx++) {
-			uint32_t entry = (m->table & 0x1FFFFFF) + ((uint32_t) chunkAt(w, cx, cy) + (uint32_t) layer * 0x400) * 4;
-			uint32_t offset = entry + 4 <= w->gba->memory.romSize ? rom32(w->gba, entry) : 0;
-			memset(cells, 0, sizeof(cells));
-			if (offset && !unpackChunk(w, m->table + offset, cells)) {
+			if (k && !chunkOnce(w, 1, cx, cy, cells)) {
 				return false;
 			}
 			for (int i = 0; i < 1024; i++) {
 				int tx = i & 31;
 				int ty = i >> 5;
-				uint32_t cell = cells[(ty >> 1) * 16 + (tx >> 1)] & 0xFFFF;
+				uint32_t under = ground[cx][(ty >> 1) * 16 + (tx >> 1)];
+				uint32_t cell = (k ? cells[(ty >> 1) * 16 + (tx >> 1)] : under) & 0xFFFF;
 				int t = ((const uint8_t*) w->gba->memory.wram)[(ROOM_MAP + cell * 4 + (ty & 1) * 2 + (tx & 1)) & 0x3FFFF];
+				int at = m->climateList ? climateOf(under, cy * 16 + (ty >> 1)) : 0;
 				uint32_t* o = &out[ty * 1024 + cx * 32 + tx];
-				uint32_t under = k ? *o : 0;
+				uint32_t below = k ? *o : 0;
 				uint32_t mixed = 0;
 				for (int s = 0; s < 24; s += 8) {
-					mixed |= ((((under >> s) & 0xFF) * (64 - filled[t]) + ((color[t] >> s) & 0xFF) * filled[t]) / 64) << s;
+					mixed |= ((((below >> s) & 0xFF) * (64 - filled[at][t]) + ((color[at][t] >> s) & 0xFF) * filled[at][t]) / 64) << s;
 				}
-				*o = mixed | 0xFF000000;
+				// The top byte tells what may be left out around the world: the filler there, and spots without a climate.
+				uint32_t kind = 0xFF;
+				if (m->climateList) {
+					uint32_t what = under & 0xFFFF;
+					kind = !what || (what >= FILLER && what < FILLER + 4) ? 0x01 : (under >> 24 & 63 ? 0xFF : 0x02);
+				}
+				*o = mixed | kind << 24;
 			}
 		}
 	}
@@ -2656,23 +2778,39 @@ bool wide_world_row(DuoWide* w, int cy, uint32_t* out) {
 bool wide_world_view(DuoWide* w, int x, int y, int step, int width, int height, uint32_t* out) {
 	struct World* m = &w->world;
 	w->regs = w->gba->memory.io;
-	if ((io(w, 0) & 0x87) != 2 || !m->ready) {
+	if ((io(w, 0) & 0x87) != 2 || !m->ready || !climatesReady(w)) {
 		return false;
 	}
 	static const int bgs[2] = {3, 2};
-	for (int k = 0; k < 2; k++) {
-		uint16_t cnt = io(w, 0x08 + bgs[k] * 2);
-		const uint32_t* cells = NULL;
-		int piece = -1;
-		for (int row = 0; row < height; row++) {
-			for (int col = 0; col < width; col++) {
-				uint16_t c = worldPixel(w, cnt, x + col * step, y + row * step, &cells, &piece);
-				if (c & SOLID) {
-					out[row * width + col] = mColorFrom555(c & 0x7FFF) | 0xFF000000;
-				} else if (!k) {
-					out[row * width + col] = 0xFF000000;
+	const uint32_t* cells[2] = {NULL, NULL};
+	int piece = -1;
+	for (int row = 0; row < height; row++) {
+		int py = y + row * step;
+		for (int col = 0; col < width; col++) {
+			int px = x + col * step;
+			int here = (py >> 8 & 31) << 5 | (px >> 8 & 31);
+			if (here != piece) {
+				piece = here;
+				cells[0] = worldChunk(w, 0, px >> 8, py >> 8);
+				cells[1] = worldChunk(w, 1, px >> 8, py >> 8);
+			}
+			uint32_t color = 0xFF000000;
+			int in = ((py >> 4) & 15) * 16 + ((px >> 4) & 15);
+			int climate = m->climateList && cells[0] ? climateOf(cells[0][in], (py >> 4) & 511) : (m->climateList ? 0 : -1);
+			for (int k = 1; k >= 0; k--) { // what's on top hides the rest
+				if (!cells[k]) {
+					continue;
+				}
+				uint32_t cell = cells[k][in] & 0xFFFF;
+				uint32_t tile = ((const uint8_t*) w->gba->memory.wram)[(ROOM_MAP + cell * 4 + ((py >> 3) & 1) * 2
+						+ ((px >> 3) & 1)) & 0x3FFFF];
+				uint16_t c = climateDot(w, climate, bgs[k], tile, (py & 7) * 8 + (px & 7));
+				if (c) {
+					color = mColorFrom555(c & 0x7FFF) | 0xFF000000;
+					break;
 				}
 			}
+			out[row * width + col] = color;
 		}
 	}
 	return true;
@@ -3368,6 +3506,14 @@ int wide_mode(DuoWide* w) {
 }
 
 #ifdef DUO_WIDE_TEST
+bool wide_test_cells(int layer, int cx, int cy, uint32_t* out) {
+	const uint32_t* cells = worldChunk(s_wide, layer, cx, cy);
+	if (cells) {
+		memcpy(out, cells, CHUNK_CELLS * 4);
+	}
+	return cells != NULL;
+}
+
 void wide_test_objs(int* o) {
 	memcpy(o, s_wide->objY, sizeof(s_wide->objY));
 }

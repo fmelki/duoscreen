@@ -190,14 +190,17 @@ JNIEXPORT jboolean JNICALL FN(nativeWorldState)(JNIEnv* env, jclass cls, jintArr
 	return JNI_TRUE;
 }
 
-// Fills row (0-31) of the 1024x1024 world picture.
+// Fills row (0-31) of the 1024x1024 world picture. WorldMap explains the top byte.
 JNIEXPORT jboolean JNICALL FN(nativeWorldRow)(JNIEnv* env, jclass cls, jint row, jintArray out) {
 	(void) cls;
 	static uint32_t px[1024 * 32];
 	if (!g_duo || row < 0 || row > 31 || (*env)->GetArrayLength(env, out) < 1024 * 1024 || !duo_world_row(g_duo, row, px)) {
 		return JNI_FALSE;
 	}
-	to_argb(px, 1024 * 32);
+	for (int i = 0; i < 1024 * 32; ++i) {
+		uint32_t c = px[i];
+		px[i] = (c & 0xFF00FF00u) | ((c & 0xFFu) << 16) | ((c >> 16) & 0xFFu); // the top byte tells what's there
+	}
 	(*env)->SetIntArrayRegion(env, out, row * 1024 * 32, 1024 * 32, (const jint*) px);
 	return JNI_TRUE;
 }
