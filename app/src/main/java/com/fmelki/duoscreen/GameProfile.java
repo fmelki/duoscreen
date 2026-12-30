@@ -31,7 +31,14 @@ final class GameProfile {
     final int queue;       // action queue, sorted by priority each round
     final int battleFlag;  // 1 while a battle is on screen; 0 if this game's flag isn't known
 
-    /** The field Psynergy list on screen (u16 IDs). 0 = not known yet; CastTask finds it. */
+    /**
+     * Where the game keeps the address of its menu's data. That's placed wherever there's room, e.g. elsewhere on the
+     * world map than in a town. 0 = not known: then CastTask looks for the list itself.
+     */
+    int menuPointer;
+    /** How far into that data the field Psynergy list on screen is (u16 IDs). */
+    static final int MENU_LIST = 0x1C4;
+    /** The list's address, if it had to be looked for. 0 = not found yet. */
     int menuList;
     /** The Psynergy list's cursor. 0 = not known yet; CastTask finds it. */
     int menuCursor;
@@ -45,13 +52,13 @@ final class GameProfile {
     volatile Map<Integer, byte[]> icons = new HashMap<>();
 
     private GameProfile(int kind, int pcBase, int enemyBase, int queue, int battleFlag,
-                        int menuList, int menuCursor, int nameBase) {
+                        int menuPointer, int menuCursor, int nameBase) {
         this.kind = kind;
         this.pcBase = pcBase;
         this.enemyBase = enemyBase;
         this.queue = queue;
         this.battleFlag = battleFlag;
-        this.menuList = menuList;
+        this.menuPointer = menuPointer;
         this.menuCursor = menuCursor;
         this.nameBase = nameBase;
     }
@@ -64,7 +71,7 @@ final class GameProfile {
     static GameProfile forCode(String code) {
         if (code != null && code.startsWith("AGF")) {
             return new GameProfile(LOST_AGE, 0x02000520, 0x020308C8, 0x02030338, 0x0300130F,
-                    0x03002944, 0x03007DE4, 679);
+                    0x030000DC, 0x03007DE4, 679);
         }
         if (code != null && code.startsWith("AGS")) {
             return new GameProfile(GOLDEN_SUN, 0x02000500, 0x02030878, 0x02030338, 0, 0, 0, -1);

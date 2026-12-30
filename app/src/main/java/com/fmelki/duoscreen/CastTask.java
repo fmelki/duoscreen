@@ -63,7 +63,7 @@ final class CastTask {
         }
         switch (phase) {
             case 0:
-                if (game.menuList == 0) {
+                if (game.menuPointer == 0) {
                     noteLookalikes();
                 }
                 previous = readMenuList();
@@ -82,6 +82,14 @@ final class CastTask {
             case 3: {
                 // Wait until the game shows a character's list (or a new one after pressing R).
                 int[] shown = readMenuList();
+                if (game.menuPointer == 0 && tries == 0
+                        && (shown.length == 0 || java.util.Arrays.equals(shown, previous))) {
+                    int elsewhere = scanForList(null); // it moves, e.g. between towns and the world map
+                    if (elsewhere != 0) {
+                        game.menuList = elsewhere;
+                        shown = readMenuList();
+                    }
+                }
                 boolean fresh = shown.length > 0 && (tries == 0 ? polls >= 10 || !java.util.Arrays.equals(shown, previous)
                         : !java.util.Arrays.equals(shown, previous));
                 if (!fresh && polls++ < 120) {
@@ -105,7 +113,7 @@ final class CastTask {
                     previous = shown;
                     polls = 0;
                     press(Emulator.KEY_R, 8);
-                } else if (game.menuList == 0) {
+                } else if (game.menuPointer == 0 && game.menuList == 0) {
                     leaveMenuOpen();
                     return 0;
                 } else {
@@ -363,13 +371,15 @@ final class CastTask {
 
     /** The game's on-screen Psynergy list, as ability IDs (flag bits removed). Empty if not showing. */
     private int[] readMenuList() {
-        if (game.menuList == 0) {
-            game.menuList = phase == 3 ? scanForList(null) : 0;
-            if (game.menuList == 0) {
-                return new int[0];
-            }
+        int at = game.menuList;
+        if (game.menuPointer != 0) {
+            Emulator.nativeReadMem(game.menuPointer, list, 4);
+            at = GameState.u32(list, 0) + GameProfile.MENU_LIST;
         }
-        Emulator.nativeReadMem(game.menuList, list, list.length);
+        if (at < IWRAM || at > IWRAM + 0x8000 - list.length) {
+            return new int[0]; // no menu
+        }
+        Emulator.nativeReadMem(at, list, list.length);
         int[] out = new int[32];
         int n = 0;
         for (int k = 0; k < 32; k++) {
