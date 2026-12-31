@@ -429,6 +429,18 @@ final class CompanionView extends View {
         invalidate();
     }
 
+    private String pictureInfo = "";
+
+    /** One line about the picture being drawn, shown on the Screens page. */
+    void setPictureInfo(String line) {
+        if (!line.equals(pictureInfo)) {
+            pictureInfo = line;
+            if (page() == PAGE_SCREENS) {
+                invalidate();
+            }
+        }
+    }
+
     void setGames(String[] names, int playing) {
         gameNames = names;
         gamePlaying = playing;
@@ -1356,7 +1368,8 @@ final class CompanionView extends View {
         }
         top = option(c, w, pad, top, "Game size on the top screen. Small matches the bottom screen.", sizes);
         top = option(c, w, pad, top,
-                "Widescreen fills the space around the game. No slowdown keeps big spells smooth.",
+                "Widescreen fills the space around the game. No slowdown keeps big spells smooth."
+                        + (pictureInfo.isEmpty() ? "" : " " + pictureInfo + "."),
                 new Btn(A_WIDE, 0, wide ? "Widescreen: on" : "Widescreen: off", null, wide ? 1 : 0),
                 new Btn(A_NO_SLOWDOWN, 0, noSlowdown ? "No slowdown: on" : "No slowdown: off", null,
                         noSlowdown ? 1 : 0));

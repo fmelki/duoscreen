@@ -85,6 +85,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
     private final int[] sharedPixels = new int[Emulator.MAX_WIDTH * Emulator.MAX_HEIGHT];
     private int sharedWidth = Emulator.WIDTH;
     private int sharedHeight = Emulator.HEIGHT;
+    private volatile int viewRepairs; // times the wide picture was gone without being switched off
     private boolean sharedPlain; // nothing to extend on this screen: show the game itself bigger
     private final int[] sharedPeerPixels = new int[Emulator.WIDTH * Emulator.HEIGHT];
     private boolean frameReady;
@@ -385,6 +386,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
             }
             showSideBySide();
             settings.setScreens(Settings.SCREENS_NORMAL);
+            commands.add(new int[] {CMD_VIDEO, 0});
             return;
         }
         switch (mode) {
@@ -711,6 +713,19 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         };
     }
 
+    /** What is really being drawn, for the Screens page. */
+    private void showPictureInfo(CompanionView view) {
+        int width;
+        int height;
+        synchronized (frameLock) {
+            width = sharedWidth;
+            height = sharedHeight;
+        }
+        int repairs = viewRepairs;
+        view.setPictureInfo("Drawing " + width + " x " + height
+                + (repairs > 0 ? ". Widescreen repaired: " + repairs : ""));
+    }
+
     private void refreshCompanion() {
         CompanionView view = companion;
         if (view == null) {
@@ -719,6 +734,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         view.setToggles(fastToggle, settings.enemyInfo);
         view.setSpeedIndex(settings.speedIndex);
         view.setPicture(settings.wide, settings.noSlowdown, settings.size);
+        showPictureInfo(view);
         String[] gameNames = new String[games.size()];
         int playing = -1;
         for (int i = 0; i < gameNames.length; i++) {
@@ -1505,7 +1521,10 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                     meterFrames = 0;
                     CompanionView view = companion;
                     if (view != null) {
-                        view.post(() -> view.setSpeedPercent(percent));
+                        view.post(() -> {
+                            view.setSpeedPercent(percent);
+                            showPictureInfo(view);
+                        });
                     }
                 }
             }
@@ -1550,12 +1569,40 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         }
 
         private void applyVideoSettings() {
-            // With the game on the bottom screen there's no room around it to fill.
-            boolean fill = settings.wide && settings.screens != Settings.SCREENS_SWAPPED;
-            side = fill ? Settings.VIEWS[settings.size][0] : 0;
-            tall = fill ? Settings.VIEWS[settings.size][1] : 0;
+            int view = wantedView();
+            side = view < 0 ? 0 : Settings.VIEWS[view][0];
+            tall = view < 0 ? 0 : Settings.VIEWS[view][1];
             Emulator.nativeSetView(side, tall);
             Emulator.nativeSetCpuBoost(settings.noSlowdown ? CPU_BOOST : 1);
+        }
+
+        /** Which of the bigger pictures the settings ask for, or -1 for just the original. */
+        private int wantedView() {
+            // With the game on the bottom screen there's no room around it to fill.
+            return settings.wide && settings.screens != Settings.SCREENS_SWAPPED ? settings.size : -1;
+        }
+
+        private boolean viewLost; // the last picture came without its surroundings, though they were asked for
+        private long viewRetry;
+
+        /** Before each frame that will be shown: makes sure the picture is the one the settings ask for. */
+        private void checkView() {
+            int view = wantedView();
+            int wantSide = view < 0 ? 0 : Settings.VIEWS[view][0];
+            int wantTall = view < 0 ? 0 : Settings.VIEWS[view][1];
+            if (side != wantSide || tall != wantTall) {
+                // The command for a setting that was just changed can still be on its way: not a fault.
+                if (commands.isEmpty()) {
+                    viewRepairs++;
+                }
+                applyVideoSettings();
+            } else if (viewLost && frames >= viewRetry) {
+                viewRetry = frames + 30;
+                viewRepairs++;
+                Emulator.nativeSetView(0, 0); // or it would take the same size for no change
+                applyVideoSettings();
+            }
+            viewLost = false;
         }
 
         private final CastTask.Host castHost = new CastTask.Host() {
@@ -1572,6 +1619,9 @@ public final class MainActivity extends Activity implements CompanionView.Listen
 
         /** Runs one game frame and queues its sound, keeping the sound queue at a steady level. */
         private void stepFrame(boolean withSound, boolean shown) {
+            if (shown) {
+                checkView();
+            }
             Emulator.nativeSkipView(!shown);
             int period = Settings.TURBO_PERIODS[settings.turboIndex];
             boolean turboOn = (frames % period) < period / 2;
@@ -1628,6 +1678,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
 
         private void publishFrame() {
             boolean wide = side > 0 && Emulator.nativeGetViewFrame(pixels);
+            viewLost = side > 0 && !wide;
             if (!wide) {
                 Emulator.nativeGetFrame(pixels);
             }
