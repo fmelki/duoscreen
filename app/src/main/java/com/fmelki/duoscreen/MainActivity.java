@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.ActivityOptions;
 import android.content.Intent;
 import android.graphics.Bitmap;
+import android.graphics.ImageDecoder;
 import android.graphics.BitmapFactory;
 import android.hardware.display.DisplayManager;
 import android.media.AudioAttributes;
@@ -39,6 +40,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
     private static final int REQ_GS1_ROM = 43;
     private static final int REQ_GS1_SAVE = 44;
     private static final int REQ_EXPORT = 45;
+    private static final int REQ_PICTURE = 50; // plus the hero
     private static final int CMD_IMPORT = 3;
     private static final int CMD_LINK_OPEN = 4;
     private static final int CMD_LINK_CLOSE = 5;
@@ -199,6 +201,17 @@ public final class MainActivity extends Activity implements CompanionView.Listen
             }
             return;
         }
+        if (requestCode >= REQ_PICTURE && requestCode < REQ_PICTURE + HeroArt.HEROES) {
+            int hero = requestCode - REQ_PICTURE;
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                if (copyTo(data.getData(), new File(getCacheDir(), "picture" + hero))) {
+                    loadPicture(hero, true);
+                } else {
+                    toast("Couldn't open that picture");
+                }
+            }
+            return;
+        }
         if (requestCode == REQ_EXPORT) {
             if (resultCode == RESULT_OK && data != null && data.getData() != null) {
                 pendingExport = data.getData();
@@ -238,6 +251,42 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         pick.addCategory(Intent.CATEGORY_OPENABLE);
         pick.setType("*/*");
         startActivityForResult(pick, request);
+    }
+
+    /** Puts the player's own picture of a hero on the panel; a newly chosen one is kept only if it can be read. */
+    private void loadPicture(int hero, boolean chosen) {
+        File kept = new File(getFilesDir(), "hero" + hero + ".picture");
+        File file = chosen ? new File(getCacheDir(), "picture" + hero) : kept;
+        if (!file.exists()) {
+            return;
+        }
+        new Thread(() -> {
+            Bitmap picture = null;
+            try {
+                // Applies a photo's rotation too. Made no bigger than the panel needs.
+                picture = ImageDecoder.decodeBitmap(ImageDecoder.createSource(file), (decoder, info, source) -> {
+                    int longest = Math.max(info.getSize().getWidth(), info.getSize().getHeight());
+                    decoder.setTargetSampleSize(Math.max(1, (longest + 1599) / 1600));
+                    decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+                });
+            } catch (Exception | OutOfMemoryError e) {
+                // Not a picture.
+            }
+            if (chosen && (picture == null || !copyTo(Uri.fromFile(file), kept))) {
+                file.delete();
+                toast("That file isn't a picture DuoScreen can show");
+                return;
+            }
+            if (chosen) {
+                file.delete();
+            }
+            Bitmap ready = picture;
+            runOnUiThread(() -> {
+                if (companion != null && ready != null) {
+                    companion.setPicture(hero, ready);
+                }
+            });
+        }, "duoscreen-picture").start();
     }
 
     private void exportSave() {
@@ -543,7 +592,12 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         }
         view.setListener(this);
         view.setLook(gameFont, gameColors);
+        view.setCastLook(settings.castLook);
         view.setIcons(profile == null ? null : profile.icons, iconColors);
+        view.setHeroArt(profile == null ? null : profile.heroArt);
+        for (int i = 0; i < HeroArt.HEROES; i++) {
+            loadPicture(i, false);
+        }
         view.setVibration(settings.vibration);
         refreshCompanion();
         refreshSlots();
@@ -981,6 +1035,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
     private void showIcons() {
         if (companion != null) {
             companion.setIcons(profile == null ? null : profile.icons, iconColors);
+            companion.setHeroArt(profile == null ? null : profile.heroArt);
         }
     }
 
@@ -1077,6 +1132,16 @@ public final class MainActivity extends Activity implements CompanionView.Listen
                     // The Psynergy page stays open; Back returns to the main panel.
                     castRequest = new int[] {arg >>> 16, arg & 0xFFFF};
                 }
+                break;
+            }
+            case CompanionView.A_LOOK:
+                settings.saveCastLook();
+                return;
+            case CompanionView.A_PICTURE: {
+                Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                pick.addCategory(Intent.CATEGORY_OPENABLE);
+                pick.setType("image/*");
+                startActivityForResult(pick, REQ_PICTURE + arg);
                 break;
             }
             case CompanionView.A_GAME:

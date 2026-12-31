@@ -155,10 +155,12 @@ final class Settings {
     volatile int size;           // game size on the top screen, an index into VIEWS
     volatile boolean allNames;   // map: every place name, or only visited places
     volatile boolean noSlowdown; // faster game processor
+    final CastLook castLook;     // the touch Psynergy page
     volatile int vibration;      // of the panel's buttons, see Buzzer.LABELS
 
     Settings(SharedPreferences prefs) {
         this.prefs = prefs;
+        castLook = CastLook.load(prefs.getString("castLook", null));
         speedIndex = clamp(prefs.getInt("speed", DEFAULT_SPEED), SPEEDS.length);
         turboIndex = clamp(prefs.getInt("turbo", DEFAULT_TURBO), TURBO_PERIODS.length);
         enemyInfo = prefs.getBoolean("enemyInfo", true);
@@ -323,6 +325,10 @@ final class Settings {
     void nextVibration() {
         vibration = (vibration + 1) % Buzzer.LABELS.length;
         prefs.edit().putInt("vibration", vibration).apply();
+    }
+
+    void saveCastLook() {
+        prefs.edit().putString("castLook", castLook.save()).apply();
     }
 
     void setWide(boolean on) {

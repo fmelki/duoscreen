@@ -55,6 +55,20 @@ final class CompanionView extends View {
     static final int A_WIDE = 37;
     static final int A_NO_SLOWDOWN = 38;
     static final int A_NAMES = 40;          // show all place names, or only visited ones
+    static final int A_LOOK = 42;           // the look of the Psynergy page changed: save it
+    static final int A_PICTURE = 43;        // arg: hero to choose a picture for
+    private static final int T_ITEM = 50;   // while customizing. arg as for A_CAST
+    private static final int T_LOOK = 51;   // arg: what to change
+    private static final int T_HERO_UP = 52;
+    private static final int T_HERO_DOWN = 53;
+    private static final int LOOK_ICONS = 0;
+    private static final int LOOK_SPRITES = 1;
+    private static final int LOOK_ART = 2;
+    private static final int LOOK_RESET = 3;
+    private static final int CONFIRM_RESET = 100; // in confirmSlot
+    private static final int ROW_DP = 42;   // height of a Psynergy button with its name
+    private static final int SPRITE_FROM = 5; // the pixel columns that heroes standing still take up
+    private static final int SPRITE_COLUMNS = 22;
     private static final int T_ZOOM = 31;   // map close-up on or off, handled here
     private static final int T_FIND = 32;   // map back to the party, handled here
     static final int A_SIZE = 39;           // arg: index into Settings.VIEWS
@@ -69,6 +83,7 @@ final class CompanionView extends View {
     static final int PAGE_PSYNERGY = 5;
     static final int PAGE_GAMES = 6;
     static final int PAGE_MAP = 7;
+    static final int PAGE_ARRANGE = 8; // the Psynergy page while customizing it
 
     static final int SLOTS = 6; // slot 0 is the quick-save slot
 
@@ -96,6 +111,8 @@ final class CompanionView extends View {
         boolean dimSub;
         float size = 14;  // of the label, in dp
         Bitmap icon;      // shown before the label
+        boolean square;   // only the picture, no label
+        boolean off;      // looks disabled but can be tapped
 
         final RectF rect = new RectF();
 
@@ -183,6 +200,17 @@ final class CompanionView extends View {
     private final Runnable latePress = this::pressTouched;
     private int vibration;
     private final java.util.Map<Integer, Bitmap> icons = new java.util.HashMap<>();
+    // By hero
+    private final java.util.Map<Integer, Bitmap> sprites = new java.util.HashMap<>();
+    private final java.util.Map<Integer, Bitmap> portraits = new java.util.HashMap<>();
+    private final java.util.Map<Integer, Integer> portraitColors = new java.util.HashMap<>();
+    private final java.util.Map<Integer, Bitmap> pictures = new java.util.HashMap<>(); // the player's own
+    private CastLook look = new CastLook();
+    private int lifted;                  // the Psynergy being moved, as in A_CAST; 0 = none
+    private float liftedWidth;
+    private float liftedHeight;
+    private float liftedSize;
+    private final Runnable longPress = this::lift;
 
     CompanionView(Context context) {
         super(context);
@@ -292,6 +320,41 @@ final class CompanionView extends View {
         invalidate();
     }
 
+    /** How the Psynergy page is arranged. Changed here; A_LOOK tells when to save it. */
+    void setCastLook(CastLook l) {
+        look = l;
+        invalidate();
+    }
+
+    /** The heroes' pictures from the game, or null. */
+    void setHeroArt(HeroArt art) {
+        sprites.clear();
+        portraits.clear();
+        portraitColors.clear();
+        for (int i = 0; art != null && i < HeroArt.HEROES; i++) {
+            if (art.sprites[i] != null) {
+                int[] middle = new int[SPRITE_COLUMNS * HeroArt.SIZE];
+                for (int y = 0; y < HeroArt.SIZE; y++) {
+                    System.arraycopy(art.sprites[i], y * HeroArt.SIZE + SPRITE_FROM, middle, y * SPRITE_COLUMNS,
+                            SPRITE_COLUMNS);
+                }
+                sprites.put(i, Bitmap.createBitmap(middle, SPRITE_COLUMNS, HeroArt.SIZE, Bitmap.Config.ARGB_8888));
+            }
+            if (art.portraits[i] != null) {
+                portraits.put(i, Bitmap.createBitmap(art.portraits[i], HeroArt.SIZE, HeroArt.SIZE,
+                        Bitmap.Config.ARGB_8888));
+                portraitColors.put(i, art.portraits[i][0]);
+            }
+        }
+        invalidate();
+    }
+
+    /** The player's own picture for a hero. */
+    void setPicture(int hero, Bitmap picture) {
+        pictures.put(hero, picture);
+        invalidate();
+    }
+
     void setPlaces(WorldMap.Place[] list, java.util.Set<Integer> been, boolean showAll) {
         places = list;
         visited = been;
@@ -317,6 +380,7 @@ final class CompanionView extends View {
         }
         page = newPage;
         touched = null;
+        putDown();
         press.clear();
         dragging = false;
         confirmSlot = -1;
@@ -451,6 +515,7 @@ final class CompanionView extends View {
                 drawGames(c, w, h, pad);
                 break;
             case PAGE_PSYNERGY:
+            case PAGE_ARRANGE:
                 drawPsynergyPage(c, w, h, pad);
                 break;
             default:
@@ -720,12 +785,29 @@ final class CompanionView extends View {
 
     private void drawPsynergyPage(Canvas c, float w, float h, float pad) {
         float bh = 40 * dp;
-        layoutRow(row(new Btn(T_PAGE, PAGE_MAIN, "Back", null, 0),
-                new Btn(A_PSYNERGY, 0, "Game's Psynergy menu", null, 0)), pad, w - pad, pad, bh);
-        float top = pad + bh + 8 * dp;
-        float quickTop = h - pad - 46 * dp;
-        layoutRow(quickRow(), pad, w - pad, quickTop, 46 * dp);
+        boolean arranging = page == PAGE_ARRANGE;
         GameState s = state;
+        float top;
+        if (arranging) {
+            boolean sure = confirmSlot == CONFIRM_RESET && System.currentTimeMillis() < confirmUntil;
+            layoutRow(row(new Btn(T_PAGE, PAGE_PSYNERGY, "Done", null, 0),
+                    new Btn(T_LOOK, LOOK_RESET, sure ? "Tap again to reset" : "Reset order", null, sure ? 2 : 0)),
+                    pad, w - pad, pad, bh);
+            layoutRow(row(new Btn(T_LOOK, LOOK_ICONS, look.icons ? "Buttons: icons" : "Buttons: names", null, 0),
+                    new Btn(T_LOOK, LOOK_SPRITES, look.sprites ? "Sprites: on" : "Sprites: off", null, 0),
+                    new Btn(T_LOOK, LOOK_ART, "Art: " + CastLook.ART_LABELS[look.art], null, 0)),
+                    pad, w - pad, pad + bh + 6 * dp, bh);
+            top = pad + 2 * bh + 14 * dp;
+        } else {
+            layoutRow(row(new Btn(T_PAGE, PAGE_MAIN, "Back", null, 0),
+                    new Btn(A_PSYNERGY, 0, "Game's Psynergy menu", null, 0),
+                    new Btn(T_PAGE, PAGE_ARRANGE, "Customize", null, 0)), pad, w - pad, pad, bh);
+            top = pad + bh + 8 * dp;
+        }
+        float quickTop = h - pad - 46 * dp;
+        if (!arranging) {
+            layoutRow(quickRow(), pad, w - pad, quickTop, 46 * dp);
+        }
         if (s == null || s.inBattle) {
             centerText(c, s == null ? "Starting…" : "Field Psynergy works outside battle",
                     w / 2, (top + h) / 2, 15, TEXT_2);
@@ -733,71 +815,52 @@ final class CompanionView extends View {
         }
         text.setTextSize(12 * dp);
         text.setColor(TEXT_2);
-        top = wrapText(c, "Tap a Psynergy to use it. Healing ones ask who to heal on the game screen.",
-                pad, w - pad, top + 10 * dp, 15 * dp) + 10 * dp;
+        String help = "Tap a Psynergy to use it. Healing ones ask who to heal on the game screen.";
+        if (arranging) {
+            help = lifted != 0 ? "Moving " + GameState.psynergyName(lifted & 0xFFFF)
+                    : "Hold a Psynergy and drag to move it. Tap one to hide or show it.";
+        }
+        top = wrapText(c, help, pad, w - pad, top + 10 * dp, 15 * dp) + 10 * dp;
+        if (lifted != 0) {
+            top = listTop; // the shorter text mustn't make everything jump
+        }
 
         listTop = top;
-        listBottom = quickTop - 8 * dp;
-        float gap = 6 * dp;
-        float rh = 42 * dp;
-        float headH = 26 * dp;
-        int cols = 3;
-        float cw = (w - 2 * pad - (cols - 1) * gap) / cols;
-
-        // Measure first, so scrolling can be clamped.
-        float content = 0;
-        float size = 16; // one for all of them
-        for (GameState.Fighter f : s.party) {
-            for (int id : f.fieldPsynergy) {
-                float room = cw - 12 * text.unit();
-                if (icons.containsKey(id)) {
-                    text.setTextSize(16 * dp);
-                    room -= text.iconSize() + 4 * dp;
-                }
-                size = Math.min(size, fitText(GameState.psynergyName(id), size, room));
+        listBottom = arranging ? h - pad : quickTop - 8 * dp;
+        List<HeroBlock> blocks = new ArrayList<>();
+        float content = measureHeroes(blocks, s, w, pad, arranging);
+        if (blocks.isEmpty()) {
+            boolean any = false;
+            for (GameState.Fighter f : s.party) {
+                any |= f.fieldPsynergy.length > 0;
             }
-            if (f.fieldPsynergy.length == 0) {
-                continue;
-            }
-            int rows = (f.fieldPsynergy.length + cols - 1) / cols;
-            content += headH + rows * (rh + gap) + 6 * dp;
-        }
-        if (content == 0) {
-            centerText(c, "Nobody in the party has field Psynergy yet", w / 2, (top + h) / 2, 14, TEXT_2);
+            centerText(c, any ? "All Psynergy is hidden. Customize brings it back."
+                    : "Nobody in the party has field Psynergy yet", w / 2, (top + h) / 2, 14, TEXT_2);
             return;
         }
         float maxScroll = Math.max(0, content - (listBottom - listTop));
+        if (lifted != 0) {
+            scrollWhileMoving();
+        }
         scrollY = Math.max(0, Math.min(maxScroll, scrollY));
 
         c.save();
         c.clipRect(0, listTop, w, listBottom);
-        float y = listTop - scrollY;
-        for (GameState.Fighter f : s.party) {
-            if (f.fieldPsynergy.length == 0) {
-                continue;
+        for (HeroBlock b : blocks) {
+            b.top += listTop - scrollY;
+            if (lifted != 0 && lifted >>> 16 == b.hero.id) {
+                dropIn(b);
             }
-            text.setTextSize(14 * dp);
-            text.setColor(TEXT);
-            text.draw(c, f.name, pad, y + 17 * dp);
-            text.setTextSize(12 * dp);
-            text.setColor(TEXT_2);
-            text.setTextAlign(Paint.Align.RIGHT);
-            text.draw(c, "PP " + f.pp + "/" + f.maxPp, w - pad, y + 17 * dp);
-            text.setTextAlign(Paint.Align.LEFT);
-            y += headH;
-            for (int i = 0; i < f.fieldPsynergy.length; i++) {
-                int id = f.fieldPsynergy[i];
-                float x = pad + (i % cols) * (cw + gap);
-                float yy = y + (i / cols) * (rh + gap);
-                Btn b = new Btn(A_CAST, (f.id << 16) | id, GameState.psynergyName(id), null, 0);
-                b.size = size;
-                b.icon = icons.get(id);
-                b.inList = true;
-                b.rect.set(x, yy, x + cw, yy + rh);
-                buttons.add(b);
-                drawButton(c, b);
-            }
-            y += ((f.fieldPsynergy.length + cols - 1) / cols) * (rh + gap) + 6 * dp;
+            drawHero(c, b, w, pad, arranging, b == blocks.get(0), b == blocks.get(blocks.size() - 1));
+        }
+        if (lifted != 0) {
+            Btn b = new Btn(T_ITEM, lifted, GameState.psynergyName(lifted & 0xFFFF), null, 1);
+            b.icon = icons.get(lifted & 0xFFFF);
+            b.square = look.icons;
+            b.size = liftedSize;
+            float half = liftedWidth / 2;
+            b.rect.set(fingerX - half, fingerY - liftedHeight * 0.7f, fingerX + half, fingerY + liftedHeight * 0.3f);
+            drawButton(c, b);
         }
         c.restore();
         if (maxScroll > 0) {
@@ -807,6 +870,282 @@ final class CompanionView extends View {
             tmp.set(w - 4 * dp, thumbY, w - 1 * dp, thumbY + thumbH);
             text.rect(c, tmp.left, tmp.top, tmp.right, tmp.bottom, text.highlight());
         }
+    }
+
+    /** One hero on the Psynergy page: picture on the left, name and buttons beside it. */
+    private static final class HeroBlock {
+        GameState.Fighter hero;
+        List<Integer> items;
+        float top;
+        float height;
+        float left;      // of the buttons
+        float gridTop;   // from the block's top
+        float cellW;
+        float cellH;
+        float inset;     // room around it for the picture's frame
+        int cols;
+        float size;      // of the names
+        Bitmap art;
+        boolean own;     // the player's picture
+    }
+
+    private int spriteUnit() {
+        return Math.max(1, Math.round(58 * dp / HeroArt.SIZE));
+    }
+
+    /** Works out where everything goes. Returns the height of it all. */
+    private float measureHeroes(List<HeroBlock> blocks, GameState s, float w, float pad, boolean arranging) {
+        float gap = 6 * dp;
+        float headH = 26 * dp;
+        float size = 16; // one for all of them
+        float y = 0;
+        List<Integer> party = new ArrayList<>();
+        for (GameState.Fighter f : s.party) {
+            party.add(f.id);
+        }
+        for (int id : look.heroes(party)) {
+            HeroBlock b = new HeroBlock();
+            b.hero = s.party.get(party.indexOf(id));
+            b.items = look.abilities(id, b.hero.fieldPsynergy);
+            if (!arranging) {
+                b.items.removeIf(i -> look.isHidden(id, i));
+            }
+            if (b.items.isEmpty()) {
+                continue;
+            }
+            b.own = look.art == CastLook.ART_OWN && pictures.containsKey(id);
+            b.art = look.art == CastLook.ART_OFF ? null : (b.own ? pictures : portraits).get(id);
+            b.inset = b.art == null ? 0 : 8 * dp;
+            boolean sprite = look.sprites && sprites.containsKey(id);
+            b.left = pad + b.inset + (sprite ? SPRITE_COLUMNS * spriteUnit() + 6 * dp : 0);
+            float room = w - pad - b.inset - b.left;
+            if (look.icons) {
+                b.cellW = ROW_DP * 1.5f * dp;
+                b.cellH = b.cellW;
+                b.cols = Math.max(1, (int) ((room + gap) / (b.cellW + gap)));
+            } else {
+                b.cols = 3;
+                b.cellW = (room - (b.cols - 1) * gap) / b.cols;
+                b.cellH = ROW_DP * dp;
+                for (int i : b.items) {
+                    float space = b.cellW - 12 * text.unit();
+                    if (icons.containsKey(i)) {
+                        text.setTextSize(16 * dp);
+                        space -= text.iconSize() + 4 * dp;
+                    }
+                    size = Math.min(size, fitText(GameState.psynergyName(i), size, space));
+                }
+            }
+            b.gridTop = b.inset + headH + (arranging ? 12 * dp : 0); // the arrows need more room than the name
+            int rows = (b.items.size() + b.cols - 1) / b.cols;
+            b.height = b.gridTop + rows * (b.cellH + gap) - gap + b.inset;
+            if (sprite) {
+                b.height = Math.max(b.height, 2 * b.inset + HeroArt.SIZE * spriteUnit());
+            }
+            b.top = y;
+            y += b.height + 12 * dp;
+            blocks.add(b);
+        }
+        for (HeroBlock b : blocks) {
+            b.size = size;
+        }
+        return y;
+    }
+
+    private void drawHero(Canvas c, HeroBlock b, float w, float pad, boolean arranging, boolean first, boolean last) {
+        if (b.top > listBottom || b.top + b.height < listTop) {
+            return;
+        }
+        float gap = 6 * dp;
+        GameState.Fighter f = b.hero;
+        if (b.art != null) {
+            drawArt(c, b, new RectF(pad, b.top, w - pad, b.top + b.height));
+        }
+        Bitmap sprite = look.sprites ? sprites.get(f.id) : null;
+        float textLeft = b.left;
+        if (sprite != null) {
+            int u = spriteUnit();
+            float x = Math.round(pad + b.inset);
+            float y = Math.round(b.top + b.inset);
+            tmp.set(x, y, x + sprite.getWidth() * u, y + sprite.getHeight() * u);
+            c.drawBitmap(sprite, null, tmp, pixels);
+        }
+        float line = b.top + b.inset + (arranging ? 23 : 17) * dp;
+        text.setTextSize(14 * dp);
+        text.setColor(TEXT);
+        text.drawOutlined(c, f.name, textLeft, line);
+        float right = w - pad - b.inset;
+        if (arranging) {
+            float bh = 34 * dp;
+            float bw = 64 * dp;
+            List<Btn> tools = new ArrayList<>();
+            if (look.art == CastLook.ART_OWN) {
+                tools.add(new Btn(A_PICTURE, f.id, "Picture", null, 0));
+            }
+            tools.add(new Btn(T_HERO_UP, f.id, "Up", null, first ? 3 : 0));
+            tools.add(new Btn(T_HERO_DOWN, f.id, "Down", null, last ? 3 : 0));
+            float x = right - tools.size() * bw - (tools.size() - 1) * gap;
+            for (Btn t : tools) {
+                t.inList = true;
+                t.size = fitText("Picture", 14, bw - 12 * text.unit());
+                t.rect.set(x, b.top + b.inset, x + bw, b.top + b.inset + bh);
+                x += bw + gap;
+                buttons.add(t);
+                drawButton(c, t);
+            }
+        } else {
+            String pp = "PP " + f.pp + "/" + f.maxPp;
+            text.setTextSize(12 * dp);
+            text.setColor(TEXT_2);
+            text.drawOutlined(c, pp, right - text.measureText(pp), line);
+        }
+        text.setSeeThrough(b.art == null ? 1 : 0.55f);
+        for (int i = 0; i < b.items.size(); i++) {
+            int id = b.items.get(i);
+            int key = f.id << 16 | id;
+            float x = b.left + (i % b.cols) * (b.cellW + gap);
+            float y = b.top + b.gridTop + (i / b.cols) * (b.cellH + gap);
+            if (key == lifted) {
+                tmp.set(x, y, x + b.cellW, y + b.cellH); // the gap it would drop into
+                text.inset(c, tmp);
+                continue;
+            }
+            boolean off = arranging && look.isHidden(f.id, id);
+            Btn btn = new Btn(arranging ? T_ITEM : A_CAST, key, GameState.psynergyName(id), null, 0);
+            btn.size = b.size;
+            btn.icon = icons.get(id);
+            btn.inList = true;
+            btn.square = look.icons;
+            btn.off = off;
+            btn.rect.set(x, y, x + b.cellW, y + b.cellH);
+            buttons.add(btn);
+            drawButton(c, btn);
+        }
+        text.setSeeThrough(1);
+    }
+
+    /** The hero's picture filling the block, darkened so that names stay easy to read. */
+    private void drawArt(Canvas c, HeroBlock b, RectF area) {
+        c.save();
+        float edge = text.unit(); // the frame's corners are rounded
+        c.clipRect(area.left + edge, area.top + edge, area.right - edge, area.bottom - edge);
+        float aw = b.art.getWidth();
+        float ah = b.art.getHeight();
+        if (b.own) {
+            // Covers the block. When it's cut at the top and bottom, more is kept of the top: that's where faces are.
+            float k = Math.max(area.width() / aw, area.height() / ah);
+            float x = area.centerX() - aw * k / 2;
+            float y = area.top - (ah * k - area.height()) * 0.25f;
+            tmp.set(x, y, x + aw * k, y + ah * k);
+            c.drawBitmap(b.art, null, tmp, smooth);
+        } else {
+            // A small portrait: on the right in whole pixels, on its own background colour.
+            text.rect(c, area.left, area.top, area.right, area.bottom, portraitColors.get(b.hero.id));
+            int k = (int) Math.ceil(Math.min(area.height(), area.width() * 0.6f) / ah);
+            float x = Math.round(area.right - aw * k - 4 * text.unit());
+            float y = Math.round(Math.min(area.top, area.bottom - ah * k));
+            if (ah * k < area.height()) {
+                y = Math.round(area.bottom - ah * k);
+            }
+            tmp.set(x, y, x + aw * k, y + ah * k);
+            c.drawBitmap(b.art, null, tmp, pixels);
+        }
+        text.rect(c, area.left, area.top, area.right, area.bottom, 0x59000000);
+        c.restore();
+        text.frame(c, area);
+    }
+
+    // ---------------------------------------------------------------- moving Psynergy around
+
+    private void lift() {
+        if (page != PAGE_ARRANGE || touched == null || touched.action != T_ITEM || dragging) {
+            return;
+        }
+        lifted = touched.arg;
+        liftedWidth = touched.rect.width();
+        liftedHeight = touched.rect.height();
+        liftedSize = touched.size;
+        press.clear();
+        if (listener != null) {
+            listener.onPress(); // felt when it comes loose
+        }
+        invalidate();
+    }
+
+    /** Moves the lifted one to the place under the finger. */
+    private void dropIn(HeroBlock b) {
+        float gap = 6 * dp;
+        int col = (int) Math.floor((fingerX - b.left + gap / 2) / (b.cellW + gap));
+        int line = (int) Math.floor((fingerY - b.top - b.gridTop + gap / 2) / (b.cellH + gap));
+        int last = b.items.size() - 1;
+        int to = Math.max(0, line) * b.cols + Math.max(0, Math.min(b.cols - 1, col));
+        to = line < 0 ? 0 : Math.min(last, to);
+        int id = lifted & 0xFFFF;
+        if (b.items.indexOf(id) >= 0 && b.items.indexOf(id) != to) {
+            look.move(b.hero.id, b.hero.fieldPsynergy, id, to);
+            b.items = look.abilities(b.hero.id, b.hero.fieldPsynergy);
+        }
+    }
+
+    /** With the finger near the top or bottom, the list moves along. */
+    private void scrollWhileMoving() {
+        float edge = 36 * dp;
+        float over = fingerY < listTop + edge ? fingerY - listTop - edge
+                : (fingerY > listBottom - edge ? fingerY - listBottom + edge : 0);
+        if (over != 0) {
+            scrollY += Math.max(-edge, Math.min(edge, over)) * 0.25f;
+            postInvalidateOnAnimation();
+        }
+    }
+
+    private void putDown() {
+        removeCallbacks(longPress);
+        if (lifted != 0) {
+            lifted = 0;
+            lookChanged();
+        }
+    }
+
+    private void lookChanged() {
+        invalidate();
+        if (listener != null) {
+            listener.onAction(A_LOOK, 0);
+        }
+    }
+
+    private void changeLook(int what) {
+        if (what == LOOK_ICONS) {
+            look.icons = !look.icons;
+        } else if (what == LOOK_SPRITES) {
+            look.sprites = !look.sprites;
+        } else if (what == LOOK_ART) {
+            look.art = (look.art + 1) % CastLook.ART_LABELS.length;
+        } else {
+            long now = System.currentTimeMillis();
+            if (confirmSlot != CONFIRM_RESET || now >= confirmUntil) {
+                confirmSlot = CONFIRM_RESET;
+                confirmUntil = now + 2500;
+                postDelayed(this::invalidate, 2600);
+                invalidate();
+                return;
+            }
+            look.resetOrder();
+        }
+        confirmSlot = -1;
+        lookChanged();
+    }
+
+    private void moveHero(int id, int by) {
+        List<Integer> party = new ArrayList<>();
+        if (state != null) {
+            for (GameState.Fighter f : state.party) {
+                if (f.fieldPsynergy.length > 0) {
+                    party.add(f.id);
+                }
+            }
+        }
+        look.moveHero(party, id, by);
+        lookChanged();
     }
 
     private void drawMap(Canvas c, float w, float h, float pad) {
@@ -1076,12 +1415,32 @@ final class CompanionView extends View {
 
     private void drawButton(Canvas c, Btn b) {
         // The styles have the same order: normal, chosen, warning, disabled.
-        android.graphics.RectF face = text.button(c, b.rect, b.style,
+        int style = b.off ? 3 : b.style;
+        android.graphics.RectF face = text.button(c, b.rect, style,
                 press.depth(b.action, b.arg, SystemClock.uptimeMillis()));
-        int textColor = b.style == 3 ? TEXT_3 : (b.style == 2 ? YELLOW : TEXT);
+        int textColor = style == 3 ? TEXT_3 : (b.style == 2 ? YELLOW : TEXT);
         float edge = 6 * text.unit();
         float inner = face.width() - 2 * edge;
-        if (b.icon != null) {
+        if (b.square && b.icon != null) {
+            float room = Math.min(inner, face.height() - 2 * edge);
+            float is = Math.max(1, (int) (room / PsynergyIcons.SIZE)) * PsynergyIcons.SIZE;
+            text.picture(c, b.icon, face.centerX() - is / 2, face.centerY() - is / 2, is, b.off ? 0x60 : 0xFF);
+        } else if (b.square) {
+            // No picture for this one: its name, a word on each line.
+            String[] words = b.label.split(" ");
+            float fit = 12;
+            for (String word : words) {
+                fit = Math.min(fit, fitText(word, fit, inner));
+            }
+            text.setTextSize(fit * dp);
+            text.setColor(textColor);
+            text.setTextAlign(Paint.Align.CENTER);
+            for (int i = 0; i < words.length; i++) {
+                text.draw(c, words[i], face.centerX(),
+                        text.centered(face.centerY() + (i - (words.length - 1) / 2f) * 15 * dp));
+            }
+            text.setTextAlign(Paint.Align.LEFT);
+        } else if (b.icon != null) {
             // Like the game's own list: the picture in front, the name after it.
             text.setTextSize(b.size * dp);
             float is = text.iconSize();
@@ -1422,6 +1781,11 @@ final class CompanionView extends View {
                 downY = y;
                 downScroll = scrollY;
                 dragging = false;
+                fingerX = x;
+                fingerY = y;
+                if (touched != null && touched.action == T_ITEM) {
+                    postDelayed(longPress, 260);
+                }
                 if (touched != null && touched.inList) {
                     postDelayed(latePress, 70); // it could be the start of scrolling
                 } else {
@@ -1429,9 +1793,16 @@ final class CompanionView extends View {
                 }
                 return true;
             case MotionEvent.ACTION_MOVE:
+                if (lifted != 0) {
+                    fingerX = x;
+                    fingerY = y;
+                    invalidate();
+                    return true;
+                }
                 if (listVisible() && downY >= listTop && downY <= listBottom
                         && (dragging || Math.abs(y - downY) > 8 * dp)) {
                     dragging = true;
+                    removeCallbacks(longPress);
                     letGo();
                     scrollY = downScroll - (y - downY);
                     invalidate();
@@ -1443,6 +1814,12 @@ final class CompanionView extends View {
                 }
                 return true;
             case MotionEvent.ACTION_UP:
+                if (lifted != 0) {
+                    putDown();
+                    letGo();
+                    return true;
+                }
+                removeCallbacks(longPress);
                 if (!dragging && touched != null && onTouched(x, y)) {
                     if (!press.held()) {
                         pressTouched(); // a tap quicker than the wait above
@@ -1456,6 +1833,7 @@ final class CompanionView extends View {
                 dragging = false;
                 return true;
             case MotionEvent.ACTION_CANCEL:
+                putDown();
                 letGo();
                 dragging = false;
                 return true;
@@ -1507,6 +1885,19 @@ final class CompanionView extends View {
             invalidate();
             return;
         }
+        if (b.action == T_ITEM) {
+            look.toggleHidden(b.arg >>> 16, b.arg & 0xFFFF);
+            lookChanged();
+            return;
+        }
+        if (b.action == T_LOOK) {
+            changeLook(b.arg);
+            return;
+        }
+        if (b.action == T_HERO_UP || b.action == T_HERO_DOWN) {
+            moveHero(b.arg, b.action == T_HERO_UP ? -1 : 1);
+            return;
+        }
         if (b.action == T_FIND) {
             camera.showParty(mapX, mapY);
             invalidate();
@@ -1540,7 +1931,8 @@ final class CompanionView extends View {
     }
 
     private boolean listVisible() {
-        return (page == PAGE_CONTROLS && ctlSelected == NO_BUTTON) || page == PAGE_PSYNERGY || page == PAGE_GAMES;
+        return (page == PAGE_CONTROLS && ctlSelected == NO_BUTTON) || page == PAGE_PSYNERGY
+                || page == PAGE_ARRANGE || page == PAGE_GAMES;
     }
 
     private Btn hit(float x, float y) {

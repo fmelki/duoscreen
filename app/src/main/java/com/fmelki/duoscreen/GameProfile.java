@@ -50,6 +50,8 @@ final class GameProfile {
     BitSet field = new BitSet();
     /** The pictures of those abilities (see PsynergyIcons.get); some have none. Not changed once read. */
     volatile Map<Integer, byte[]> icons = new HashMap<>();
+    /** The heroes' pictures; null until the ROM was read. */
+    volatile HeroArt heroArt;
 
     private GameProfile(int kind, int pcBase, int enemyBase, int queue, int battleFlag,
                         int menuPointer, int menuCursor, int nameBase) {
@@ -105,6 +107,7 @@ final class GameProfile {
         }
         try (RandomAccessFile f = new RandomAccessFile(rom, "r")) {
             ByteBuffer b = f.getChannel().map(FileChannel.MapMode.READ_ONLY, 0, f.length()).order(ByteOrder.LITTLE_ENDIAN);
+            heroArt = HeroArt.read(b);
             int table = findAbilities(b);
             if (table < 0) {
                 return;

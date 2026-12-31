@@ -213,7 +213,7 @@ final class GameLook {
         }
         float shadow = pushed ? 0.22f : 0;
         int base = mix(tint(colors[BASE], kind), 0xFF000000, shadow);
-        rect(c, x0, y0, x1, y1, base);
+        rect(c, x0, y0, x1, y1, base & 0xFFFFFF | Math.round(255 * solid) << 24);
         for (int i = 2; i >= 0; i--) {
             // From the inside out, so the outermost lines end up on top. Pushed in, the shadow is a good deal deeper.
             int dark = mix(tint(colors[SHADE + i], kind), 0xFF000000, shadow * 2);
@@ -224,6 +224,13 @@ final class GameLook {
             rect(c, x0 + in, y0 + in, x1 - in, y0 + in + u, dark);
             rect(c, x0 + in, y0 + in, x0 + in + u, y1 - in, dark);
         }
+    }
+
+    private float solid = 1;
+
+    /** How much of what's behind the following buttons is covered: 1 = all of it. */
+    void setSeeThrough(float covered) {
+        solid = covered;
     }
 
     /** Only the frame, for around a picture. */
@@ -375,10 +382,14 @@ final class GameLook {
     }
 
     void icon(Canvas c, Bitmap picture, float x, float y) {
+        picture(c, picture, x, y, iconSize(), 0xFF);
+    }
+
+    void picture(Canvas c, Bitmap picture, float x, float y, float size, int alpha) {
         x = Math.round(x);
         y = Math.round(y);
-        ink.setColor(0xFFFFFFFF);
-        dst.set(x, y, x + iconSize(), y + iconSize());
+        ink.setColor(alpha << 24 | 0xFFFFFF);
+        dst.set(x, y, x + size, y + size);
         c.drawBitmap(picture, null, dst, ink);
     }
 

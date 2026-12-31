@@ -73,15 +73,17 @@ final class PsynergyIcons {
     /** 16x16 colour numbers (0 = see-through), or null if there's no such picture. */
     byte[] get(int number) {
         int from = address(rom, table + number * 4);
-        if (number <= 0 || from < 0) {
-            return null; // number 0 stands for "none"
-        }
-        byte[] out = new byte[SIZE * SIZE];
+        return number <= 0 || from < 0 ? null : unpack(rom, from, SIZE * SIZE); // number 0 stands for "none"
+    }
+
+    /** A picture of so many dots as colour numbers, or null if it isn't one. The portraits are packed the same way. */
+    static byte[] unpack(ByteBuffer rom, int from, int dots) {
+        byte[] out = new byte[dots];
         byte[] recent = new byte[16];
         for (int i = 0; i < 16; i++) {
             recent[i] = (byte) i;
         }
-        Bits bits = new Bits(from);
+        Bits bits = new Bits(rom, from);
         int n = 0;
         while (true) {
             int k = bits.next();
@@ -99,10 +101,12 @@ final class PsynergyIcons {
         }
     }
 
-    private final class Bits {
+    private static final class Bits {
+        private final ByteBuffer rom;
         private long at;
 
-        Bits(int from) {
+        Bits(ByteBuffer rom, int from) {
+            this.rom = rom;
             at = from * 8L;
         }
 
