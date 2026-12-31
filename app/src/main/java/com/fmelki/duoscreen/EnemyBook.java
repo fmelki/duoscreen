@@ -14,6 +14,7 @@ final class EnemyBook {
     /** One kind of enemy. */
     static final class Entry {
         final List<String> moves = new ArrayList<>();
+        int level;
         int coins;
         int exp;
         String drop;         // null = nothing
@@ -24,7 +25,6 @@ final class EnemyBook {
     private static final int FIRST = 8;   // the number of the first enemy in the list
     private static final int MOST = 400;
     private static final int STATS = 0x0F; // level, HP, PP, attack, defense, agility, luck, turns
-    private static final int STATS_BYTES = 13;
 
     private final byte[] list;
     private final Map<Integer, Entry> read = new HashMap<>();
@@ -77,7 +77,7 @@ final class EnemyBook {
         if (at < 0 || at + BYTES > list.length || moveNames < 0) {
             return null;
         }
-        for (int i = 0; i < 5; i++) { // level, HP and PP
+        for (int i = 1; i < 5; i++) { // HP and PP; the level can be overwritten
             if (list[at + STATS + i] != record[o + STATS + i]) {
                 return null;
             }
@@ -93,6 +93,7 @@ final class EnemyBook {
                 e.moves.add(name.trim());
             }
         }
+        e.level = list[at + STATS] & 0xFF;
         e.coins = GameState.u16(list, at + 0x42);
         e.exp = GameState.u16(list, at + 0x48);
         int rate = GameState.u16(list, at + 0x46);

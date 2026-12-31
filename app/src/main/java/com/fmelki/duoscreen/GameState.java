@@ -213,7 +213,7 @@ final class GameState {
         if (battleScreen || t.battle) {
             for (int k = 0; k < ENEMIES; k++) {
                 Fighter f = readFighter(raw.enemies, k * REC, 0x80 + k, true, raw.game.field);
-                if (plausibleEnemy(f)) {
+                if (plausibleEnemy(f, flagged)) {
                     readEnemy(f, raw, k);
                     foes[k] = f;
                     s.enemies.add(f);
@@ -235,6 +235,7 @@ final class GameState {
             }
         }
         s.inBattle = !s.enemies.isEmpty();
+        tellApart(s.enemies);
         leftToRight(s.enemies);
 
         if (!s.inBattle) {
@@ -347,6 +348,9 @@ final class GameState {
         GameProfile g = raw.game;
         if (g.enemyBook != null) {
             f.book = g.enemyBook.get(f.number, b, o, g.nameBase, g.itemBase, Emulator::nativeTextGet);
+            if (f.level == 0 && f.book != null) {
+                f.level = f.book.level;
+            }
         }
         f.carries = EnemyBook.carried(b, o, g.itemBase, Emulator::nativeTextGet);
 
@@ -357,6 +361,20 @@ final class GameState {
             f.object = object;
             f.sprite = u32(raw.places, p + 4);
             f.across = across / 65536f;
+        }
+    }
+
+    /** Numbers enemies that the game left with the same name, in the order it numbers others. */
+    private static void tellApart(List<Fighter> enemies) {
+        java.util.Map<String, Integer> count = new java.util.HashMap<>();
+        for (Fighter f : enemies) {
+            count.merge(f.name, 1, Integer::sum);
+        }
+        java.util.Map<String, Integer> next = new java.util.HashMap<>();
+        for (Fighter f : enemies) {
+            if (count.get(f.name) > 1) {
+                f.name += next.merge(f.name, 1, Integer::sum);
+            }
         }
     }
 
@@ -410,9 +428,10 @@ final class GameState {
         }
     }
 
-    private static boolean plausibleEnemy(Fighter f) {
+    private static boolean plausibleEnemy(Fighter f, boolean surelyBattle) {
         return !f.name.isEmpty() && Character.isLetter(f.name.charAt(0))
-                && f.level >= 1 && f.level <= 99
+                // The number the game puts behind a name of 14 letters runs over the level, leaving 0.
+                && f.level <= 99 && (f.level > 0 || surelyBattle || f.name.length() >= 14)
                 && f.maxHp > 0 && f.hp <= f.maxHp
                 && f.agl < 10000;
     }
