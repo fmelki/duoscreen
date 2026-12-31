@@ -27,6 +27,7 @@
 #define ROOM_HOLD 30         // frames a new room gets to set its limits
 #define SHAKE 32             // the furthest an earthquake moves the picture
 #define SHAKE_HOLD 8         // frames to wait for the next jolt
+#define STILL_OFF 8          // the furthest a picture of the world map can be off from the last view of it
 #define SWING 40             // a shaking picture is back where it was within this many frames
 #define MAP_MARKS 256        // places of the room's map that are compared to tell rooms apart
 #define WIPE_LONG 45         // windows that stay longer than this aren't a wipe
@@ -56,6 +57,7 @@ struct Layer {
 	bool known;
 	bool follows;       // moves exactly with the camera (light and cloud layers drift on their own)
 	int x, y;           // room position of the screen's top left corner on this layer
+	bool haze;          // not known, but it can repeat what's in video memory
 	int offX, offY;     // where the layer's artwork starts in the room data
 	int maskX, maskY;   // the artwork repeats every mask + 1 pixels
 };
@@ -218,6 +220,8 @@ struct DuoWide {
 	int sinceScene;   // frames since a room, the world map or a battle was on screen
 	int opening;      // frames left of the curtain that opens on the world map
 	bool menu;        // the game shows a menu over the kept scenery
+	int stillTries;   // to recognise the picture on layer 1 as the kept scenery, -1 = it is
+	int stillX, stillY; // how far off it was taken
 	int blackFor;
 	int plainFor;     // frames in a row with nothing known around the screen
 	uint32_t kept[MAX_COLUMNS * MAX_ROWS];
@@ -396,7 +400,13 @@ static bool readLayers(DuoWide* w, uint32_t off, int stride, bool backwards, boo
 			l->maskX = 2047;
 			l->maskY = 2047;
 			if (!layerFits(w, bg, l)) {
-				return false;
+				// Haze that drifted off the room's map needn't take the room along with it.
+				if (w->structAt != off || w->strayed[bg] < DRIFT_FOR) {
+					return false;
+				}
+				l->known = false;
+				l->haze = true;
+				continue;
 			}
 		}
 		any = true;
@@ -1056,20 +1066,47 @@ static bool plainAt(const DuoWide* w, int x, int y) {
 	return (back & 31) <= 12 && ((back >> 5) & 31) <= 8 && ((back >> 10) & 31) <= 12;
 }
 
+/** True for the room's first block where that's a mark for "nothing here", like a dot in every tile. */
+static bool unused(const DuoWide* w, int bg, int px, int py) {
+	if (ew32(w, ROOM_MAP + (uint32_t) (((py >> 4) & 127) * 128 + ((px >> 4) & 127)) * 4) & 0xFFF) {
+		return false;
+	}
+	uint16_t entry = ew16(w, ROOM_BLOCKS);
+	for (int i = 1; i < 4; i++) {
+		if (ew16(w, ROOM_BLOCKS + i * 2) != entry) {
+			return false;
+		}
+	}
+	uint16_t cnt = io(w, 0x08 + bg * 2);
+	int black = 0;
+	for (int i = 0; i < 64; i++) {
+		uint16_t c = tilePixel(w, cnt, entry, i & 7, i >> 3);
+		black += !(c & SOLID) || ((c & 31) <= 2 && ((c >> 5) & 31) <= 2 && ((c >> 10) & 31) <= 2);
+	}
+	return black >= 44;
+}
+
 /** Percentage of a layer's tiles along one screen column (or row) that hold nothing. */
-static int emptyShare(const DuoWide* w, int bg, bool column, int at) {
+static int emptyShare(const DuoWide* w, int bg, bool column, int at, bool marksOnly) {
 	const struct Layer* l = &w->layer[bg];
 	int empty = 0;
 	int n = column ? LINES / 8 : 240 / 8;
 	for (int i = 0; i < n; i++) {
 		int along = i * 8 + 4;
-		empty += tileKind(w, bg, layerX(l, column ? at : along), layerY(l, column ? along : at)) == 2;
+		int px = layerX(l, column ? at : along);
+		int py = layerY(l, column ? along : at);
+		empty += (!marksOnly && tileKind(w, bg, px, py) == 2) || unused(w, bg, px, py);
 	}
 	return empty * 100 / n;
 }
 
+/** A backdrop that goes along with the room, but a bit of its own way too, like the sea around a ship. */
+static bool drifts(const struct Layer* l) {
+	return l->follows && ((l->offX & 15) || (l->offY & 15));
+}
+
 /** Looks past each side of the screen for the place where a layer's artwork suddenly stops. */
-static void learnEdges(const DuoWide* w, int bg, int x, int y, struct Edges* e) {
+static void learnEdges(const DuoWide* w, int bg, int x, int y, bool marksOnly, struct Edges* e) {
 	const int most[4] = {-w->left, 240 + w->right, -w->top, LINES + w->bottom};
 	for (int k = 0; k < 4; k++) {
 		bool column = k < 2;
@@ -1089,9 +1126,9 @@ static void learnEdges(const DuoWide* w, int bg, int x, int y, struct Edges* e) 
 		}
 		// Tile borders in screen positions, going outwards from the last whole tile inside.
 		int border = dir < 0 ? -(here & 7) : size + ((8 - ((here + size) & 7)) & 7);
-		int inside = emptyShare(w, bg, column, dir < 0 ? border + 12 : border - 12);
+		int inside = emptyShare(w, bg, column, dir < 0 ? border + 12 : border - 12, marksOnly);
 		for (; dir < 0 ? border > most[k] : border < most[k]; border += dir * 8) {
-			int next = emptyShare(w, bg, column, dir < 0 ? border - 4 : border + 4);
+			int next = emptyShare(w, bg, column, dir < 0 ? border - 4 : border + 4, marksOnly);
 			if ((inside <= 40 && next >= 95) || (inside <= 5 && next >= 60)) {
 				e->known[k] = true;
 				e->at[k] = here + border;
@@ -1103,15 +1140,40 @@ static void learnEdges(const DuoWide* w, int bg, int x, int y, struct Edges* e) 
 }
 
 /** Works out, for the room on screen, how its sides should be carried on. */
+/**
+ * True if the room's first block is a pattern that stands for "nothing here", rather than a plain colour: the same tile
+ * four times, with more than one colour in it. The game never lets the camera see those.
+ */
+static bool hasFiller(const DuoWide* w) {
+	uint16_t entry = ew16(w, ROOM_BLOCKS);
+	for (int i = 1; i < 4; i++) {
+		if (ew16(w, ROOM_BLOCKS + i * 2) != entry) {
+			return false;
+		}
+	}
+	uint16_t cnt = io(w, 0x0E);
+	uint16_t first = tilePixel(w, cnt, entry, 0, 0);
+	for (int i = 1; i < 64; i++) {
+		if (tilePixel(w, cnt, entry, i & 7, i >> 3) != first) {
+			return true;
+		}
+	}
+	return false;
+}
+
 /** True if nothing is drawn on this tile of the room, by any layer that moves along with it. */
-static bool bareAt(const DuoWide* w, int x, int y) {
+static bool bareAt(const DuoWide* w, int x, int y, bool filler) {
 	uint16_t dispcnt = io(w, 0);
 	for (int bg = 1; bg < 4; bg++) {
 		const struct Layer* l = &w->layer[bg];
 		// A pattern that repeats without end isn't scenery, even while it happens to be in step with the room.
-		if ((dispcnt & (0x100 << bg)) && l->known && l->follows && l->maskX > 511 && l->maskY > 511
-				&& tileKind(w, bg, layerX(l, x - w->camX), layerY(l, y - w->camY)) != 2) {
-			return false;
+		if ((dispcnt & (0x100 << bg)) && l->known && l->follows && l->maskX > 511 && l->maskY > 511) {
+			int px = layerX(l, x - w->camX);
+			int py = layerY(l, y - w->camY);
+			uint32_t block = ew32(w, ROOM_MAP + (uint32_t) (((py >> 4) & 127) * 128 + ((px >> 4) & 127)) * 4) & 0xFFF;
+			if ((block || !filler) && tileKind(w, bg, px, py) != 2) {
+				return false;
+			}
 		}
 	}
 	return true;
@@ -1126,12 +1188,13 @@ static void findBare(DuoWide* w) {
 	if (x0 < 0 || y0 < 0 || x1 > MAP_TILES || y1 > MAP_TILES || w->minX & 7 || w->minY & 7) {
 		return;
 	}
+	bool filler = hasFiller(w);
 	memset(w->bare, 0, sizeof(w->bare));
 	memset(w->bare[0] + x0, 1, (size_t) (x1 - x0));
 	for (int y = y0; y < y1; y++) {
 		w->bare[1][y] = 1;
 		for (int x = x0; x < x1; x++) {
-			if ((w->bare[0][x] || w->bare[1][y]) && !bareAt(w, x * 8 + 4, y * 8 + 4)) {
+			if ((w->bare[0][x] || w->bare[1][y]) && !bareAt(w, x * 8 + 4, y * 8 + 4, filler)) {
 				w->bare[0][x] = 0;
 				w->bare[1][y] = 0;
 			}
@@ -1222,8 +1285,11 @@ static void studyRoom(DuoWide* w) {
 		}
 		if (l->follows) {
 			ground = true;
+			if (drifts(l)) {
+				learnEdges(w, bg, l->x, l->y, true, &w->ownEdge[bg]);
+			}
 		} else {
-			learnEdges(w, bg, l->x - l->offX, l->y - l->offY, &w->ownEdge[bg]);
+			learnEdges(w, bg, l->x - l->offX, l->y - l->offY, false, &w->ownEdge[bg]);
 		}
 	}
 	if (ground && w->bareLooks) {
@@ -1388,7 +1454,7 @@ static void textLine(const DuoWide* w, int bg, int y, int from, int to, uint16_t
 	uint16_t cnt = io(w, 0x08 + bg * 2);
 	int sx = io(w, 0x10 + bg * 4) & 0x1FF;
 	int sy = io(w, 0x12 + bg * 4) & 0x1FF;
-	bool room = w->mode == 1 && bg != 0;
+	bool room = w->mode == 1 && bg != 0 && !(l->haze && !l->known);
 	if ((bg == 0 && (y < 0 || y > 159)) || (room && !l->known)) {
 		memset(line, 0, (size_t) (to - from) * sizeof(*line));
 		return;
@@ -1421,7 +1487,9 @@ static void textLine(const DuoWide* w, int bg, int y, int from, int to, uint16_t
 	int lastRow = INT32_MIN;
 	uint16_t entry = 0;
 	bool remap = room && w->remapped && l->follows;
-	const struct Edges* own = room && w->bounded && !l->follows && !w->full ? &w->ownEdge[bg] : NULL;
+	const struct Edges* own = room && w->bounded && (!l->follows || drifts(l)) && !w->full ? &w->ownEdge[bg] : NULL;
+	int ownX = l->x - (l->follows ? 0 : l->offX);
+	int ownY = l->y - (l->follows ? 0 : l->offY);
 	for (int x = from; x < to; x++) {
 		uint16_t* out = &line[x - from];
 		if (bg == 0 && (x < 0 || x > 239)) {
@@ -1433,8 +1501,8 @@ static void textLine(const DuoWide* w, int bg, int y, int from, int to, uint16_t
 			int sideways = remap ? w->rowX[x - from] : x;
 			int down = remap ? w->rowY[x - from] : y;
 			if (own) {
-				sideways = withinOwn(own, 0, l->x - l->offX + x) - (l->x - l->offX);
-				down = withinOwn(own, 2, l->y - l->offY + y) - (l->y - l->offY);
+				sideways = withinOwn(own, 0, ownX + sideways) - ownX;
+				down = withinOwn(own, 2, ownY + down) - ownY;
 			}
 			px = layerX(l, loose ? ((x + waveX + (l->x & 7)) & 255) - (l->x & 7) : sideways + waveX);
 			py = layerY(l, down + waveY);
@@ -2269,6 +2337,179 @@ static bool worldSound(DuoWide* w) {
 	return !w->world.unpack || w->world.ready;
 }
 
+/** How much of the screen is what the map's data at hand say should be there, in percent. */
+static int worldAgrees(DuoWide* w) {
+	int right = 0;
+	int count = 0;
+	uint16_t line[240];
+	for (int y = 6; y < LINES; y += 12) {
+		w->regs = w->lineRegs[y];
+		const int32_t* a = w->lineAff[y][3];
+		affineLine(w, 3, a, 0, 240, line);
+		uint16_t cnt = io(w, 0x0E);
+		for (int x = 0; x < 240; x += 6) {
+			right += line[x] == affinePixel(w, cnt, (a[0] + (int16_t) a[2] * x) >> 8, (a[1] + (int16_t) a[3] * x) >> 8);
+			count++;
+		}
+	}
+	return right * 100 / count;
+}
+
+/** True if the kept scenery isn't what's on the screen now. */
+static bool keptElsewhere(const DuoWide* w) {
+	int width = 240 + 2 * w->side;
+	int same = 0;
+	for (int y = 6; y < LINES; y += 12) {
+		const uint32_t* now = &w->out[(y + w->top) * width + w->left];
+		const uint32_t* was = &w->kept[(y + w->top) * width + w->left];
+		for (int x = 0; x < 240; x += 6) {
+			same += !((now[x] ^ was[x]) & 0xF0F0F0);
+		}
+	}
+	return !w->haveKept || w->keptMode != 2 || same < 13 * 40 / 2;
+}
+
+/** What the game does to the kept scenery while it shows a still picture of it. */
+struct Still {
+	bool on;
+	int x, y;          // how far it's shaken
+	int effect;        // as in the blend register: 1 = mixed with a veil, 2 = brightened, 3 = darkened
+	int amount, under; // under: how much of the picture is left below the veil
+	uint32_t veil;
+};
+
+/** How much of layer 1 is the kept picture, in percent, if that was taken so far off. */
+static int stillMatch(DuoWide* w, int x, int y, int offX, int offY) {
+	int width = 240 + 2 * w->side;
+	uint16_t line[240];
+	int same = 0;
+	int count = 0;
+	for (int row = STILL_OFF + 4; row < LINES - STILL_OFF; row += 8) {
+		if (row + y < 0 || row + y >= LINES) {
+			continue;
+		}
+		textLine(w, 1, row, 0, 240, line); // colours from the palette, without any effect on top
+		const uint32_t* was = &w->kept[(row + y + offY + w->top) * width + w->left];
+		for (int col = SHAKE + STILL_OFF; col < 240 - SHAKE - STILL_OFF; col += 5) {
+			uint32_t is = line[col];
+			uint32_t old = was[col + x + offX];
+			same += (is & SOLID) && abs((int) (is & 31) - (int) ((old >> 3) & 31)) < 3
+					&& abs((int) (is >> 5 & 31) - (int) ((old >> 11) & 31)) < 3
+					&& abs((int) (is >> 10 & 31) - (int) ((old >> 19) & 31)) < 3;
+			count++;
+		}
+	}
+	return count ? same * 100 / count : 0;
+}
+
+/**
+ * For scenes on the world map, the game takes a picture of the screen, shows that on layer 1 instead of the map, and
+ * shakes, dims or lights up that. It's only as big as the screen, so whatever happens to it has to be done around it.
+ */
+static struct Still findStill(DuoWide* w) {
+	struct Still s = {0};
+	const uint16_t* regs = w->lineRegs[LINES - 1];
+	uint16_t cnt = regs[0x0A >> 1];
+	if ((regs[0] & 0x287) != 0x200 || !(cnt & 0x80) || cnt >> 14 || !w->haveKept || w->keptMode != 2) {
+		return s;
+	}
+	w->regs = regs;
+	int x = regs[0x14 >> 1] & 0xFF;
+	int y = regs[0x16 >> 1] & 0xFF;
+	x = x > 127 ? x - 256 : x;
+	y = y > 127 ? y - 256 : y;
+	if (abs(x) > SHAKE || abs(y) > SHAKE) {
+		return s;
+	}
+	if (w->stillTries >= 0) {
+		if (w->stillTries++ > 20) {
+			return s; // it's something else
+		}
+		// Is it really what was there? The map may have been shaking when the picture was taken.
+		int best = 0;
+		for (int far = 0; far <= STILL_OFF && best < 90; far++) {
+			for (int dy = -far; dy <= far; dy++) {
+				for (int dx = -far; dx <= far; dx++) {
+					if (abs(dx) != far && abs(dy) != far) {
+						continue;
+					}
+					int now = stillMatch(w, x, y, dx, dy);
+					if (now > best) {
+						best = now;
+						w->stillX = dx;
+						w->stillY = dy;
+					}
+				}
+			}
+		}
+		if (best < 55) {
+			return s;
+		}
+		w->stillTries = -1;
+	}
+	s.on = true;
+	s.x = x;
+	s.y = y;
+	uint16_t blend = regs[0x50 >> 1];
+	int effect = (blend >> 6) & 3;
+	if (effect > 1 && (blend & 2)) {
+		s.effect = effect;
+		s.amount = regs[0x54 >> 1] & 31;
+	} else if (effect == 1 && (blend & 1) && (blend & 0x200)) {
+		// The layer in front, over everything: in the corners it has the colour that belongs outside too.
+		uint16_t corners[4];
+		textLine(w, 0, 0, 0, 1, &corners[0]);
+		textLine(w, 0, 0, 239, 240, &corners[1]);
+		textLine(w, 0, LINES - 1, 0, 1, &corners[2]);
+		textLine(w, 0, LINES - 1, 239, 240, &corners[3]);
+		if ((corners[0] & SOLID) && corners[0] == corners[1] && corners[0] == corners[2] && corners[0] == corners[3]) {
+			s.effect = 1;
+			s.amount = regs[0x52 >> 1] & 31;
+			s.under = regs[0x52 >> 1] >> 8 & 31;
+			s.under = s.under > 16 ? 16 : s.under;
+			s.veil = mColorFrom555(corners[0] & 0x7FFF);
+		}
+	}
+	s.amount = s.amount > 16 ? 16 : s.amount;
+	return s;
+}
+
+static uint32_t stillPixel(const DuoWide* w, const struct Still* s, int x, int y) {
+	x = within(x + s->x + w->stillX, -w->left, 239 + w->right);
+	y = within(y + s->y + w->stillY, -w->top, LINES - 1 + w->bottom);
+	uint32_t c = w->kept[(y + w->top) * (240 + 2 * w->side) + x + w->left];
+	switch (s->effect) {
+	case 1: c = mix(s->veil, c, s->amount, s->under); break;
+	case 2: c = s->amount ? brighten(c, s->amount) : c; break;
+	case 3: c = s->amount ? darken(c, s->amount) : c; break;
+	default: break;
+	}
+	return c | 0xFF000000;
+}
+
+/** The same, around the screen; and where the shaken picture leaves the screen's edge without one, there too. */
+static void showStill(DuoWide* w, const struct Still* s) {
+	int width = 240 + 2 * w->side;
+	uint16_t front[240];
+	for (int y = -w->top; y < LINES + w->bottom; y++) {
+		uint32_t* to = &w->out[(y + w->top) * width + w->left];
+		bool inside = y >= 0 && y < LINES;
+		bool rowGone = y + s->y < 0 || y + s->y >= LINES;
+		if (inside && (rowGone || s->x)) {
+			w->regs = w->lineRegs[y];
+			textLine(w, 0, y, 0, 240, front);
+		}
+		for (int x = -w->left; x < 240 + w->right; x++) {
+			if (inside && x >= 0 && x < 240) {
+				if ((!rowGone && x + s->x >= 0 && x + s->x < 240) || (s->effect != 1 && (front[x] & SOLID))) {
+					continue;
+				}
+			}
+			to[x] = stillPixel(w, s, x, y);
+		}
+	}
+}
+
 /** Copies the kept scenery around the screen, with the fade the game is applying now. */
 static void showKept(DuoWide* w) {
 	int width = 240 + 2 * w->side;
@@ -2472,6 +2713,9 @@ static void settleFrame(DuoWide* w) {
 			return;
 		}
 	}
+	if (w->mode) {
+		w->stillTries = 0;
+	}
 	if (w->mode == 3) {
 		w->haveKept = false;
 		w->menu = false;
@@ -2504,7 +2748,11 @@ static void settleFrame(DuoWide* w) {
 	if (w->mode == 2) {
 		w->menu = false;
 		w->plainFor = black ? w->plainFor : 0;
-		if (worldSound(w)) {
+		bool sound = worldSound(w);
+		if (!sound && w->world.ready && keptElsewhere(w) && worldAgrees(w) > 97) {
+			sound = true; // the data are of another place, but the right one
+		}
+		if (sound) {
 			memcpy(w->kept, w->out, (size_t) (width * (LINES + 2 * w->tall)) * sizeof(uint32_t));
 			w->haveKept = true;
 			w->keptMode = 2;
@@ -2542,6 +2790,13 @@ static void settleFrame(DuoWide* w) {
 	int shut = black ? 0 : blackLines(w, false);
 	int shutBelow = shut ? blackLines(w, true) : 0;
 	bool curtain = shut && abs(shut - shutBelow) <= 3;
+	struct Still still = findStill(w);
+	if (still.on && !black && !curtain) {
+		w->menu = true;
+		w->plainFor = 0;
+		showStill(w, &still);
+		return;
+	}
 	if (w->menu && !black) {
 		w->plainFor = 0;
 		if (curtain) {
