@@ -20,6 +20,8 @@ final class HeroArt {
             0xD300, 0x2200, 0x0090, ANY, 0x1880, 0x0080, 0x18C0, 0xBD00};
     // "Show the portrait of r5": all are in one file, whose number the ldr in front gets
     private static final int[] FIND_PORTRAIT = {ANY, ANY, ANY, 0x1C2B, 0x2D7F, 0xD900, 0x3B70, 0x005B, 0x5A1B};
+    // "Which portrait does r0 have?": looked up in a list of pairs ending with -1, as they aren't in the heroes' order
+    private static final int[] FIND_FACE = {0x280F, ANY, ANY, 0x2500, 0x5F53, 0x2501, 0x426D, 0x42AB};
     private static final int SPRITE_BYTES = 20;
     private static final int FACING = 3; // of the five directions in a row, the one towards the player
     private static final int COLORS = 224;
@@ -181,6 +183,18 @@ final class HeroArt {
         return n + 1;
     }
 
+    /** The number of a hero's portrait. Piers has 8, while 7 is Alex. */
+    private int faceOf(int hero) {
+        int code = search(FIND_FACE);
+        int list = code < 0 || half(code + 4) >> 8 != 0x4A ? -1 : address(loadedFrom(code + 4));
+        for (int at = list; list >= 0 && at < list + 64 && rom.getShort(at) >= 0; at += 4) {
+            if (rom.getShort(at) == hero) {
+                return rom.getShort(at + 2);
+            }
+        }
+        return hero == 7 ? 8 : hero;
+    }
+
     private void readPortraits() {
         int code = search(FIND_PORTRAIT);
         if (code < 0 || half(code) >> 8 != 0x48 || half(code + 2) >> 11 != 0x1E || half(code + 4) >> 11 != 0x1F) {
@@ -196,7 +210,8 @@ final class HeroArt {
         }
         int file = address(files + number * 4);
         for (int i = 0; i < HEROES && file >= 0; i++) {
-            int offset = half(file + i * 2);
+            int face = faceOf(i);
+            int offset = face < 0 ? 0 : half(file + face * 2);
             if (offset < HEROES * 2) {
                 continue;
             }
