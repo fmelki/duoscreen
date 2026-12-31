@@ -38,6 +38,7 @@
 #define MAX_SITES 40
 #define PLACED 1024          // sprite positions remembered (a few frames' worth)
 #define SPRITE_MARK 0xD5     // breakpoint number placed where the game checks a sprite's y
+#define UNPACK_FRAMES 12      // an area's code is surely complete this long after it began to change
 #define MAX_LOCALS 96         // places in one area's own code
 #define LOCAL_FROM 0x8000    // where the game loads the code that belongs to an area
 #define LOCAL_TO 0xFF00
@@ -162,6 +163,9 @@ struct DuoWide {
 		int off0;         // how much is added to the position for the check
 		int limit;
 	} locals[MAX_LOCALS];
+	uint32_t code[(LOCAL_TO - LOCAL_FROM) / 4]; // the area's code at the last look
+	uint32_t unpackedAt; // when the game was last seen writing over it
+	bool unpacking;
 	uint32_t splitAt;          // where in EWRAM the area keeps the line at which it switches a layer over, 0 = nowhere
 	int localCount;
 	int localScans, localWait; // searches left to do, and frames until the next
@@ -3404,6 +3408,20 @@ static void findLocals(DuoWide* w) {
 }
 
 /** Keeps up with the area's code: the game loads it anew with every room. */
+/** False while an area's code is being written: more of it changed since the last look than its few variables. */
+static bool codeStill(DuoWide* w) {
+	const uint16_t* now = (const uint16_t*) &w->gba->memory.wram[LOCAL_FROM >> 2];
+	const uint16_t* before = (const uint16_t*) w->code;
+	int changed = 0;
+	for (int i = 0; i < (LOCAL_TO - LOCAL_FROM) / 2; i++) {
+		changed += now[i] != before[i];
+	}
+	if (changed) {
+		memcpy(w->code, now, sizeof(w->code));
+	}
+	return changed <= 64;
+}
+
 static void watchLocals(DuoWide* w, bool newRoom) {
 	if (!w->side) {
 		return;
@@ -3412,12 +3430,33 @@ static void watchLocals(DuoWide* w, bool newRoom) {
 	for (int i = 0; i < w->localCount && !lost; i++) {
 		lost = ew16(w, w->locals[i].off) != (0xBE00 | SPRITE_MARK);
 	}
+	uint32_t now = (uint32_t) w->gba->video.frameCounter;
+	if (lost) {
+		// The game is unpacking an area's code over the old one: another area's, or the same one's after a battle.
+		// Unpacking copies from what it has just written, so a breakpoint put in now would be copied to places
+		// where nothing ever takes it out again, and the game would crash on it.
+		restoreLocals(w);
+		w->localCount = 0;
+		w->unpackedAt = now;
+		w->unpacking = true;
+	}
 	if (lost || newRoom) {
 		w->localScans = 3;
 		w->localWait = 1;
 	}
-	if (w->localScans && --w->localWait <= 0) {
+	if (!w->localScans) {
+		return;
+	}
+	bool still = codeStill(w);
+	if (w->unpacking && now - w->unpackedAt >= UNPACK_FRAMES) {
+		w->unpacking = false;
+	}
+	if (w->unpacking || !still || w->shownMode == 3) {
+		return;
+	}
+	if (--w->localWait <= 0) {
 		findLocals(w);
+		memcpy(w->code, &w->gba->memory.wram[LOCAL_FROM >> 2], sizeof(w->code));
 		w->localScans--;
 		w->localWait = 20;
 	}
