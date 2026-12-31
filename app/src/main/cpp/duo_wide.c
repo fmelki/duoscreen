@@ -133,6 +133,8 @@ struct DuoWide {
 	int16_t rowX[MAX_COLUMNS], rowY[MAX_COLUMNS];
 	uint8_t rowPast[MAX_COLUMNS]; // how far past the edge a reflected pixel is
 	uint8_t bare[2][MAP_TILES]; // columns and rows of the room, in tiles, that hold nothing from end to end
+	int sinceJump;              // frames since the picture went elsewhere, so that the view could as well
+	bool shook;                 // a shake may have left the view a bit off
 	int bareLooks;              // frames left in which to look for them
 	int shown[4];               // how far the real screen has been: left, right, top, bottom
 	struct Edges ownEdge[4];    // of backdrops that move on their own
@@ -504,6 +506,7 @@ static void settleLimits(DuoWide* w) {
 		w->localWait = 1;
 	}
 	bool changed = memcmp(game, w->own.game, sizeof(game)) != 0;
+	bool jumped = abs(w->camX - w->lastCamX) > 24 || abs(w->camY - w->lastCamY) > 24;
 	memcpy(w->own.game, game, sizeof(game));
 	if (!w->own.known || w->own.age < ROOM_HOLD) {
 		w->own.known = true;
@@ -520,9 +523,13 @@ static void settleLimits(DuoWide* w) {
 			w->own.restX = w->camX;
 			w->own.restY = w->camY;
 			w->own.gone = 0;
-		} else {
+		} else if (jumped || !holds(w->own.limits, game)) {
 			memcpy(w->own.limits, game, sizeof(game));
 		}
+		// Otherwise the game only keeps its own camera to a part of the same place for a while, e.g. at the edge of a
+		// village. The rest was in view a moment ago, so it can stay there.
+	} else if (jumped && !w->own.lifted && !w->own.shaking) {
+		memcpy(w->own.limits, game, sizeof(game));
 	}
 	if (w->own.lifted) {
 		w->own.shaking = SHAKE_HOLD;
@@ -1158,6 +1165,11 @@ static void stopAtBare(DuoWide* w) {
 		}
 		if (k & 1) {
 			w->shown[k] = now[k] > w->shown[k] ? now[k] : w->shown[k];
+			int in = (w->shown[k] - 1) >> 3;
+			if (in >= 0 && in < MAP_TILES - 1 && w->shown[k] < end && bare[in] && ((in + 1) * 8 >= end || bare[in + 1])) {
+				*limit[k] = w->shown[k]; // the real screen is among them already: go along with it exactly
+				continue;
+			}
 			for (int t = (w->shown[k] + 7) >> 3; t * 8 < end && t < MAP_TILES; t++) {
 				if (bare[t] && ((t + 1) * 8 >= end || bare[t + 1])) {
 					*limit[k] = t * 8;
@@ -1166,6 +1178,11 @@ static void stopAtBare(DuoWide* w) {
 			}
 		} else {
 			w->shown[k] = now[k] < w->shown[k] ? now[k] : w->shown[k];
+			int in = w->shown[k] >> 3;
+			if (in >= 0 && in < MAP_TILES && w->shown[k] > end && bare[in] && (in * 8 <= end || bare[in - 1])) {
+				*limit[k] = w->shown[k];
+				continue;
+			}
 			for (int t = (w->shown[k] >> 3) - 1; t * 8 >= end && t >= 0; t--) {
 				if (bare[t] && (t * 8 <= end || bare[t - 1])) {
 					*limit[k] = (t + 1) * 8;
@@ -1189,6 +1206,8 @@ static void studyRoom(DuoWide* w) {
 		memset(w->strayed, 0, sizeof(w->strayed));
 		w->studied = 0;
 	}
+	bool jumped = abs(w->camX - w->lastCamX) > 24 || abs(w->camY - w->lastCamY) > 24;
+	w->sinceJump = jumped || w->blackFor || w->own.age < ROOM_HOLD ? 0 : w->sinceJump + 1;
 	int movedX = abs(w->camX - w->lastCamX);
 	int movedY = abs(w->camY - w->lastCamY);
 	w->moved = movedX > movedY ? movedX : movedY;
@@ -1288,7 +1307,9 @@ static int viewStart(int cam, int screen, int margin, int min, int max) {
 
 /** Stops the view at the room's edges; the party walks on towards the side of the picture. */
 static void aimView(DuoWide* w) {
-	if (w->own.shaking && w->studied > 24) {
+	bool steady = w->sinceJump > 24;
+	if (w->own.shaking && steady) {
+		w->shook = true;
 		// Everything shakes, so the added parts have to as well.
 		w->startX = w->camX - w->left;
 		w->startY = w->camY - w->top;
@@ -1296,9 +1317,10 @@ static void aimView(DuoWide* w) {
 	}
 	int x = viewStart(w->camX, 240, w->side, w->minX, w->maxX);
 	int y = viewStart(w->camY, LINES, w->tall, w->minY, w->maxY);
-	if (w->studied > 24) {
-		// Limits can change along the way: glide over instead of jumping.
-		int step = w->moved + 3;
+	if (steady) {
+		// Limits can change along the way. Only make up for it while the picture moves anyway, a bit at a time.
+		int step = w->moved + (w->shook ? 3 : (w->moved + 1) / 2);
+		w->shook = w->shook && (abs(x - w->startX) > step || abs(y - w->startY) > step);
 		x = within(within(x, w->startX - step, w->startX + step), w->camX - 2 * w->side, w->camX);
 		y = within(within(y, w->startY - step, w->startY + step), w->camY - 2 * w->tall, w->camY);
 	}
