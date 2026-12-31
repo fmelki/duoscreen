@@ -1360,6 +1360,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
         private final short[] audio = new short[8192];
         private final GameState.Raw raw = new GameState.Raw(profile);
         private final GameState.Tracker tracker = new GameState.Tracker();
+        private final EnemyArt enemyArt = new EnemyArt(Emulator::nativeReadMem);
         private AudioTrack track;
         private int outputRate;
         private int written;        // audio frames handed to the track
@@ -1660,6 +1661,7 @@ public final class MainActivity extends Activity implements CompanionView.Listen
             lastRead = frames;
             raw.read();
             GameState s = GameState.parse(raw, tracker);
+            enemyArt.update(s, profile.heroArt == null ? null : profile.heroArt.spriteColors);
             latest = s;
             CompanionView view = companion;
             int[] colors = null;

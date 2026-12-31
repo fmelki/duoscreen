@@ -190,17 +190,20 @@ void gs_text_close(GsText* g) {
 }
 
 int gs_text_get(GsText* g, int index, char* out, size_t outSize) {
-	if (!g || index < 0 || outSize == 0) {
+	// The table we found may not be its first part, so what's before it can be read with a negative index.
+	int block = index >= 0 ? index / 256 : -((255 - index) / 256);
+	index -= block * 256;
+	if (!g || outSize == 0 || (int64_t) g->textTable + block * 8 < 0) {
 		return -1;
 	}
-	uint32_t entry = g->textTable + (uint32_t) (index / 256) * 8;
+	uint32_t entry = (uint32_t) ((int64_t) g->textTable + block * 8);
 	uint32_t start, lengths;
 	if (!romPtr(rd32(g->rom, g->size, entry), g->size, &start)
 			|| !romPtr(rd32(g->rom, g->size, entry + 4), g->size, &lengths)) {
 		return -1;
 	}
 	uint32_t off = start;
-	for (int k = 0; k < index % 256; k++) {
+	for (int k = 0; k < index; k++) {
 		if (lengths + k >= g->size) {
 			return -1;
 		}

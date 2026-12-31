@@ -35,6 +35,36 @@ final class GameState {
     static final int R_ATK = 0x3C;
     static final int R_DEF = 0x3E;
     static final int R_AGL = 0x40;
+    static final int R_BASE = 0x18;        // attack, defense, agility before anything that changes them
+    static final int R_ELEMENTS_NOW = 0x48; // as R_ELEMENTS, with what changes them in the battle
+    static final int R_LUCK = 0x42;
+    static final int R_TURNS = 0x43;       // per round
+    static final int R_HP_BACK = 0x44;     // recovered each round
+    static final int R_PP_BACK = 0x45;
+    static final int R_NUMBER = 0x14A;     // which hero or enemy this is
+    // Everything that wears off holds the number of rounds left.
+    static final int R_DEFENDING = 0x12B;
+    static final int R_POISON = 0x131;     // 2 = deadly
+    static final int R_ATTACK_TIME = 0x132;
+    static final int R_DEFENSE_TIME = 0x134;
+    static final int R_RESIST_TIME = 0x136;
+    static final int R_DELUSION = 0x138;
+    static final int R_CONFUSION = 0x139;
+    static final int R_CHARM = 0x13A;
+    static final int R_STUN = 0x13B;
+    static final int R_SLEEP = 0x13C;
+    static final int R_SEAL = 0x13D;
+    static final int R_REGENERATION = 0x13E;
+    static final int R_HAUNTED = 0x140;
+    static final int R_DEATH = 0x141;      // the Spirit of Death takes them when it runs out
+    static final int R_COUNTER = 0x143;
+    static final int R_AGILITY_TIME = 0x146;
+
+    // The battlefield, in the battle's own data: where each fighter stands
+    static final int BATTLE_DATA = -0x338; // from the action queue
+    static final int FIELD_ENEMIES = 0x230;
+    static final int FIELD_BYTES = 0x2C;
+
     static final int R_DJINN_OWNED = 0xF8; // 4 x u32 bitfields
     static final int R_DJINN_SET = 0x108;  // 4 x u32 bitfields
     static final int R_PSYNERGY = 0x58;    // 32 x u32: ability ID in the low bits (0x8000 = from the class)
@@ -63,8 +93,35 @@ final class GameState {
         boolean acted;
         boolean current;
 
+        // Only for enemies
+        int number;                       // which kind
+        int object;                       // address of its figure on the battlefield, 0 = none
+        int sprite;
+        float across;                     // where it stands: more is further left
+        final int[] power = new int[4];   // by element, as they are now
+        final int[] resist = new int[4];
+        int resistChange;
+        int baseAtk, baseDef, baseAgl, luck, turns, hpBack, ppBack;
+        final List<Effect> effects = new ArrayList<>();
+        String carries = "";
+        EnemyBook.Entry book;             // null = not known
+        EnemyArt.Picture picture;         // null = none (yet)
+
         boolean down() {
             return hp <= 0;
+        }
+    }
+
+    /** Something at work on a fighter. */
+    static final class Effect {
+        final String label;
+        final boolean good; // for the one who has it
+        final int rounds;   // left at most, 0 = until cured
+
+        Effect(String label, boolean good, int rounds) {
+            this.label = label;
+            this.good = good;
+            this.rounds = rounds;
         }
     }
 
@@ -76,6 +133,7 @@ final class GameState {
         final byte[] pcs = new byte[PCS * REC];
         final byte[] enemies = new byte[ENEMIES * REC];
         final byte[] queue = new byte[QUEUE_ENTRIES * QUEUE_STRIDE];
+        final byte[] places = new byte[ENEMIES * FIELD_BYTES];
 
         Raw(GameProfile game) {
             this.game = game;
@@ -90,6 +148,7 @@ final class GameState {
             Emulator.nativeReadMem(game.pcBase, pcs, pcs.length);
             Emulator.nativeReadMem(game.enemyBase, enemies, enemies.length);
             Emulator.nativeReadMem(game.queue, queue, queue.length);
+            Emulator.nativeReadMem(game.queue + BATTLE_DATA + FIELD_ENEMIES, places, places.length);
         }
     }
 
@@ -155,6 +214,7 @@ final class GameState {
             for (int k = 0; k < ENEMIES; k++) {
                 Fighter f = readFighter(raw.enemies, k * REC, 0x80 + k, true, raw.game.field);
                 if (plausibleEnemy(f)) {
+                    readEnemy(f, raw, k);
                     foes[k] = f;
                     s.enemies.add(f);
                 }
@@ -175,6 +235,7 @@ final class GameState {
             }
         }
         s.inBattle = !s.enemies.isEmpty();
+        leftToRight(s.enemies);
 
         if (!s.inBattle) {
             t.endBattle();
@@ -264,6 +325,89 @@ final class GameState {
         }
         t.wasLocked = s.locked;
         return s;
+    }
+
+    private static void readEnemy(Fighter f, Raw raw, int k) {
+        byte[] b = raw.enemies;
+        int o = k * REC;
+        for (int e = 0; e < 4; e++) {
+            f.power[e] = u16(b, o + R_ELEMENTS_NOW + 4 * e);
+            f.resist[e] = u16(b, o + R_ELEMENTS_NOW + 4 * e + 2);
+        }
+        f.resistChange = f.resist[0] - u16(b, o + R_ELEMENTS + 2);
+        f.baseAtk = u16(b, o + R_BASE);
+        f.baseDef = u16(b, o + R_BASE + 2);
+        f.baseAgl = u16(b, o + R_BASE + 4);
+        f.luck = b[o + R_LUCK] & 0xFF;
+        f.turns = b[o + R_TURNS] & 0xFF;
+        f.hpBack = b[o + R_HP_BACK] & 0xFF;
+        f.ppBack = b[o + R_PP_BACK] & 0xFF;
+        f.number = u16(b, o + R_NUMBER);
+        addEffects(f, b, o);
+        GameProfile g = raw.game;
+        if (g.enemyBook != null) {
+            f.book = g.enemyBook.get(f.number, b, o, g.nameBase, g.itemBase, Emulator::nativeTextGet);
+        }
+        f.carries = EnemyBook.carried(b, o, g.itemBase, Emulator::nativeTextGet);
+
+        int p = k * FIELD_BYTES;
+        int object = u32(raw.places, p);
+        int across = u32(raw.places, p + 0x10);
+        if (object >>> 24 == 2 && (object & 0xFFFFFF) < 0x40000 && Math.abs(across >> 16) < 256) {
+            f.object = object;
+            f.sprite = u32(raw.places, p + 4);
+            f.across = across / 65536f;
+        }
+    }
+
+    /** Lists them as they stand on the screen. In a game that keeps places elsewhere, their own order stays. */
+    private static void leftToRight(List<Fighter> enemies) {
+        for (Fighter f : enemies) {
+            if (f.object == 0) {
+                return;
+            }
+        }
+        Collections.sort(enemies, (a, b) -> Float.compare(b.across, a.across));
+    }
+
+    private static void addEffects(Fighter f, byte[] b, int o) {
+        if (b[o + R_POISON] != 0) {
+            f.effects.add(new Effect(b[o + R_POISON] == 1 ? "Poisoned" : "Deadly poison", false, 0));
+        }
+        lasting(f, "Asleep", false, b, o + R_SLEEP);
+        lasting(f, "Stunned", false, b, o + R_STUN);
+        lasting(f, "Confused", false, b, o + R_CONFUSION);
+        lasting(f, "Charmed", false, b, o + R_CHARM);
+        lasting(f, "Deluded", false, b, o + R_DELUSION);
+        lasting(f, "Psynergy sealed", false, b, o + R_SEAL);
+        if (b[o + R_HAUNTED] != 0) {
+            f.effects.add(new Effect("Haunted", false, 0));
+        }
+        lasting(f, "Spirit of Death", false, b, o + R_DEATH);
+        change(f, "Attack", b, o + R_ATTACK_TIME);
+        change(f, "Defense", b, o + R_DEFENSE_TIME);
+        change(f, "Agility", b, o + R_AGILITY_TIME);
+        change(f, "Resistance", b, o + R_RESIST_TIME);
+        lasting(f, "Regenerating", true, b, o + R_REGENERATION);
+        if (b[o + R_DEFENDING] != 0) {
+            f.effects.add(new Effect("Defending", true, 0));
+        }
+        if (b[o + R_COUNTER] != 0) {
+            f.effects.add(new Effect("Ready to counter", true, 0));
+        }
+    }
+
+    private static void lasting(Fighter f, String label, boolean good, byte[] b, int at) {
+        if (b[at] > 0) {
+            f.effects.add(new Effect(label, good, b[at]));
+        }
+    }
+
+    /** Rounds left, then how much by. */
+    private static void change(Fighter f, String what, byte[] b, int at) {
+        if (b[at] > 0 && b[at + 1] != 0) {
+            f.effects.add(new Effect(what + (b[at + 1] > 0 ? " up" : " down"), b[at + 1] > 0, b[at]));
+        }
     }
 
     private static boolean plausibleEnemy(Fighter f) {

@@ -11,6 +11,9 @@ final class HeroArt {
     final int[][] sprites = new int[HEROES][];
     final int[][] portraits = new int[HEROES][];
 
+    /** The colours all sprites share, by number; null if not found. */
+    int[] spriteColors;
+
     private static final int ANY = -1;
     // "Where is picture number r0?": 20 bytes for each, in the list that the ldr in it (13th) refers to
     private static final int[] FIND_SPRITE = {0xB500, 0x23F0, 0x011B, 0x33FF, 0x1C02, 0x401A, ANY, 0x009B, 0x429A,
@@ -74,7 +77,7 @@ final class HeroArt {
     }
 
     /** The colours all sprites share: behind a routine that only says where they are. */
-    private int[] spriteColors() {
+    private int[] findSpriteColors() {
         int end = Math.min(rom.limit(), 0x200000) - 8;
         for (int at = 0; at < end; at += 4) {
             if (half(at) != 0x4800 || half(at + 2) != 0x4770) {
@@ -100,8 +103,9 @@ final class HeroArt {
     }
 
     private void readSprites() {
+        int[] colors = findSpriteColors();
+        spriteColors = colors;
         int code = search(FIND_SPRITE);
-        int[] colors = spriteColors();
         if (code < 0 || colors == null || half(code + 24) >> 8 != 0x4B) {
             return;
         }

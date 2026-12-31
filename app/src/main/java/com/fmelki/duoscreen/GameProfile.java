@@ -46,6 +46,11 @@ final class GameProfile {
     boolean cursorTriple = true;
     /** Ability n's name is string nameBase + n of the ROM's text. */
     int nameBase;
+    static final int NO_TEXT = Integer.MIN_VALUE;
+    /** The same for items; may be negative. */
+    int itemBase = NO_TEXT;
+    /** The game's list of enemies, or null. */
+    volatile EnemyBook enemyBook;
     /** Ability IDs that work outside battle. */
     BitSet field = new BitSet();
     /** The pictures of those abilities (see PsynergyIcons.get); some have none. Not changed once read. */
@@ -108,6 +113,7 @@ final class GameProfile {
         try (RandomAccessFile f = new RandomAccessFile(rom, "r")) {
             ByteBuffer b = f.getChannel().map(FileChannel.MapMode.READ_ONLY, 0, f.length()).order(ByteOrder.LITTLE_ENDIAN);
             heroArt = HeroArt.read(b);
+            enemyBook = EnemyBook.find(b);
             int table = findAbilities(b);
             if (table < 0) {
                 return;
@@ -163,6 +169,7 @@ final class GameProfile {
 
     /** Finds where ability names start: Attack, Defend and Quake always sit in a row. */
     void findNames(Texts texts) {
+        findItems(texts);
         if (!supported() || isNameBase(texts, nameBase)) {
             return;
         }
@@ -170,6 +177,17 @@ final class GameProfile {
         for (int i = 0; i < 6000; i++) {
             if (isNameBase(texts, i)) {
                 nameBase = i;
+                return;
+            }
+        }
+    }
+
+    /** Herb is item 180 in both games, and the ones after it are the same too. */
+    private void findItems(Texts texts) {
+        for (int i = -1024; i < 2000 && supported(); i++) {
+            if ("Herb".equals(texts.get(i)) && "Nut".equals(texts.get(i + 1)) && "Vial".equals(texts.get(i + 2))
+                    && "Potion".equals(texts.get(i + 3))) {
+                itemBase = i - 180;
                 return;
             }
         }

@@ -58,6 +58,7 @@ final class CompanionView extends View {
     static final int A_LOOK = 42;           // the look of the Psynergy page changed: save it
     static final int A_PICTURE = 43;        // arg: hero to choose a picture for
     private static final int T_ITEM = 50;   // while customizing. arg as for A_CAST
+    private static final int T_ENEMY = 54;  // arg: enemy to look at closely, 0 = back to all
     private static final int T_LOOK = 51;   // arg: what to change
     private static final int T_HERO_UP = 52;
     private static final int T_HERO_DOWN = 53;
@@ -112,6 +113,7 @@ final class CompanionView extends View {
         float size = 14;  // of the label, in dp
         Bitmap icon;      // shown before the label
         boolean square;   // only the picture, no label
+        boolean drawn;    // drawn already, by the page
         boolean off;      // looks disabled but can be tapped
 
         final RectF rect = new RectF();
@@ -206,6 +208,10 @@ final class CompanionView extends View {
     private final java.util.Map<Integer, Integer> portraitColors = new java.util.HashMap<>();
     private final java.util.Map<Integer, Bitmap> pictures = new java.util.HashMap<>(); // the player's own
     private CastLook look = new CastLook();
+    private final java.util.Map<EnemyArt.Picture, Bitmap> enemyPictures = new java.util.HashMap<>();
+    private int openEnemy;               // its id while looking at one closely, otherwise 0
+    private boolean battleScrolls;       // more enemies than fit
+    private float enemyHeight;           // of that page's contents
     private int lifted;                  // the Psynergy being moved, as in A_CAST; 0 = none
     private float liftedWidth;
     private float liftedHeight;
@@ -232,6 +238,9 @@ final class CompanionView extends View {
     void setState(GameState s) {
         state = s;
         boolean battle = s != null && s.inBattle;
+        if (!battle) {
+            openEnemy = 0;
+        }
         if (battle && !battleShown) {
             // A battle started: bring up the battle view, whatever was open.
             battleShown = true;
@@ -1406,7 +1415,7 @@ final class CompanionView extends View {
 
     private void drawButtons(Canvas c) {
         for (Btn b : buttons) {
-            if (!b.inList) {
+            if (!b.inList && !b.drawn) {
                 drawButton(c, b);
             }
         }
@@ -1569,7 +1578,24 @@ final class CompanionView extends View {
         }
     }
 
+    private GameState.Fighter openEnemy() {
+        if (state != null && state.inBattle && page == PAGE_MAIN && enemyInfo) {
+            for (GameState.Fighter f : state.enemies) {
+                if (f.id == openEnemy) {
+                    return f;
+                }
+            }
+        }
+        return null;
+    }
+
     private void drawBattle(Canvas c, GameState s, float left, float right, float top, float bottom) {
+        GameState.Fighter open = openEnemy();
+        battleScrolls = false;
+        if (open != null) {
+            drawEnemy(c, s, open, left, right, top, bottom);
+            return;
+        }
         text.setTextSize(14 * dp);
         text.setColor(TEXT_2);
         text.draw(c, "Turn order", left, top + 14 * dp);
@@ -1583,13 +1609,13 @@ final class CompanionView extends View {
 
         float y = top + 28 * dp;
         float gap = 6 * dp;
-        int cols = 2;
-        float cw = (right - left - gap) / cols;
-        float ph = 58 * dp;
+        int cols = Math.max(2, s.party.size()); // one row, to leave room for the enemies
+        float cw = (right - left - (cols - 1) * gap) / cols;
+        float ph = (cols > 2 ? 70 : 58) * dp; // narrow ones have the agility on a line of its own
         for (int i = 0; i < s.party.size(); i++) {
             float x = left + (i % cols) * (cw + gap);
             float yy = y + (i / cols) * (ph + gap);
-            drawBattleCard(c, s.party.get(i), x, yy, cw, ph, false);
+            drawBattleCard(c, s.party.get(i), x, yy, cw, ph);
         }
         int prow = (s.party.size() + cols - 1) / cols;
         y += prow * (ph + gap) + 4 * dp;
@@ -1602,22 +1628,296 @@ final class CompanionView extends View {
         if (n == 0) {
             return;
         }
-        float eh = Math.min(70 * dp, (bottom - y - (n - 1) * gap) / n);
-        if (eh < 40 * dp) {
-            int rows = (n + 1) / 2;
-            eh = Math.min(70 * dp, (bottom - y - (rows - 1) * gap) / rows);
-            for (int i = 0; i < n; i++) {
-                float x = left + (i % 2) * (cw + gap);
-                drawBattleCard(c, s.enemies.get(i), x, y + (i / 2) * (eh + gap), cw, eh, true);
-            }
-        } else {
-            for (int i = 0; i < n; i++) {
-                drawBattleCard(c, s.enemies.get(i), left, y + i * (eh + gap), right - left, eh, true);
-            }
+        // Always one below the other, as they stand from left to right.
+        float space = bottom - y;
+        if (n > 3) {
+            gap = 4 * dp;
+        }
+        float eh = Math.max(34 * dp, Math.min(76 * dp, (space - (n - 1) * gap) / n));
+        float content = n * eh + (n - 1) * gap;
+        battleScrolls = content > space + 1;
+        listTop = y;
+        listBottom = bottom;
+        scrollY = battleScrolls ? Math.max(0, Math.min(content - space, scrollY)) : 0;
+        c.save();
+        c.clipRect(left - 4 * dp, y, right + 9 * dp, bottom + 2);
+        for (int i = 0; i < n; i++) {
+            drawEnemyCard(c, s.enemies.get(i), left, y - scrollY + i * (eh + gap), right - left, eh);
+        }
+        c.restore();
+        if (battleScrolls) {
+            float thumbH = Math.max(24 * dp, space * space / content);
+            float thumbY = y + (space - thumbH) * (scrollY / (content - space));
+            text.rect(c, right + 6 * dp, thumbY, right + 9 * dp, thumbY + thumbH, text.highlight());
         }
     }
 
-    private void drawBattleCard(Canvas c, GameState.Fighter f, float x, float y, float w, float h, boolean enemy) {
+    /** An enemy as a button that opens everything about it. */
+    private void drawEnemyCard(Canvas c, GameState.Fighter f, float x, float y, float w, float h) {
+        Btn b = new Btn(T_ENEMY, f.id, f.name, null, 0);
+        b.drawn = true;
+        b.inList = battleScrolls;
+        b.rect.set(x, y, x + w, y + h);
+        buttons.add(b);
+        boolean dim = f.acted || f.down();
+        float depth = press.depth(b.action, b.arg, SystemClock.uptimeMillis());
+        android.graphics.RectF face = text.button(c, b.rect, f.current ? GameLook.CHOSEN
+                : (dim && depth == 0 ? GameLook.DISABLED : GameLook.NORMAL), depth);
+        float edge = 6 * text.unit();
+        float top = face.top + edge;
+        float bottom = face.bottom - edge;
+        float left = face.left + edge;
+        float right = face.right - edge - 3 * dp;
+        float pictureW = Math.min(78 * dp, w * 0.24f);
+        drawPicture(c, f, left, top, left + pictureW, bottom);
+        left += pictureW + 7 * dp;
+
+        float room = bottom - top;
+        float line = top + Math.min(9 * dp, room * 0.26f);
+        float r = Math.min(8 * dp, room * 0.24f);
+        tmp.set(left, line - r, left + 2 * r, line + r);
+        text.inset(c, tmp);
+        text.setTextSize(12 * dp);
+        text.setColor(f.turn > 0 ? RED : TEXT_3);
+        text.setTextAlign(Paint.Align.CENTER);
+        text.draw(c, f.turn > 0 ? String.valueOf(f.turn) : "–", left + r, text.centered(line));
+        text.setTextAlign(Paint.Align.LEFT);
+
+        // The name first; then as much of the numbers as fits.
+        float nameLeft = left + 2 * r + 6 * dp;
+        fitText(f.name, 14, right - nameLeft);
+        float nameRight = nameLeft + text.measureText(f.name) + 8 * dp;
+        text.setColor(dim ? TEXT_3 : TEXT);
+        text.draw(c, f.name, nameLeft, text.centered(line));
+        text.setTextSize(12 * dp);
+        text.setColor(TEXT_2);
+        String hp = "HP " + f.hp + "/" + f.maxHp;
+        float numbersLeft = right;
+        for (String numbers : new String[] {"AGL " + f.agl + "  " + hp, hp, String.valueOf(f.hp)}) {
+            float x0 = right - text.measureText(numbers);
+            if (x0 >= nameRight) {
+                text.draw(c, numbers, x0, text.centered(line));
+                numbersLeft = x0;
+                break;
+            }
+        }
+        float by = line + r + Math.min(5 * dp, room * 0.08f);
+        bar(c, left, by, right - left, 7 * dp, f.hp, f.maxHp);
+
+        float chipY = by + 9 * dp;
+        if (chipY + 9 * dp > bottom + 3 * dp) {
+            // No line left for them: beside the name
+            chipY = text.centered(line) - 10 * dp;
+            left = nameRight + 4 * dp;
+            right = numbersLeft - 6 * dp;
+        }
+        if (f.down()) {
+            chip(c, "Down", RED, left, chipY);
+            return;
+        }
+        text.setTextSize(11 * dp);
+        if (f.weakElement >= 0 && left + text.measureText("Weak to " + GameState.ELEMENTS[f.weakElement]) <= right) {
+            left = chip(c, "Weak to " + GameState.ELEMENTS[f.weakElement], ELEMENT_COLORS[f.weakElement], left, chipY);
+        }
+        for (GameState.Effect e : f.effects) {
+            text.setTextSize(11 * dp);
+            if (left + text.measureText(e.label) > right) {
+                break;
+            }
+            left = chip(c, e.label, e.good ? GREEN : YELLOW, left, chipY);
+        }
+    }
+
+    /** The enemy as big as fits, standing in the middle of the area. */
+    private void drawPicture(Canvas c, GameState.Fighter f, float left, float top, float right, float bottom) {
+        if (f.picture == null) {
+            return;
+        }
+        Bitmap b = enemyPictures.get(f.picture);
+        if (b == null) {
+            if (enemyPictures.size() > 20) {
+                enemyPictures.clear();
+            }
+            b = Bitmap.createBitmap(f.picture.pixels, f.picture.width, f.picture.height, Bitmap.Config.ARGB_8888);
+            enemyPictures.put(f.picture, b);
+        }
+        float k = Math.min((right - left) / b.getWidth(), (bottom - top) / b.getHeight());
+        k = Math.min(k, 2.2f * dp); // a rat needn't look like a giant
+        k = k >= 1 ? (float) Math.floor(k * 2) / 2 : k;
+        float w = b.getWidth() * k;
+        float h = b.getHeight() * k;
+        float x = Math.round((left + right - w) / 2);
+        float y = Math.round((top + bottom - h) / 2);
+        tmp.set(x, y, x + w, y + h);
+        c.drawBitmap(b, null, tmp, pixels);
+    }
+
+    /** Everything about one enemy, in place of the overview. */
+    private void drawEnemy(Canvas c, GameState s, GameState.Fighter f, float left, float right, float top,
+                           float bottom) {
+        float bh = 38 * dp;
+        List<Btn> bar = row(new Btn(T_ENEMY, 0, "Back", null, 0));
+        int n = s.enemies.size();
+        int at = s.enemies.indexOf(f);
+        if (n > 1) {
+            bar.add(new Btn(T_ENEMY, at > 0 ? s.enemies.get(at - 1).id : -1, "Left", null, at > 0 ? 0 : 3));
+            bar.add(new Btn(T_ENEMY, at < n - 1 ? s.enemies.get(at + 1).id : -2, "Right", null, at < n - 1 ? 0 : 3));
+        }
+        layoutRow(bar, left, right, top, bh);
+        listTop = top + bh + 8 * dp;
+        listBottom = bottom;
+        scrollY = Math.max(0, Math.min(Math.max(0, enemyHeight - (listBottom - listTop)), scrollY));
+        c.save();
+        c.clipRect(left - 4 * dp, listTop, right + 9 * dp, listBottom);
+        float y = listTop - scrollY;
+        float start = y;
+
+        // Who it is
+        float boxH = 104 * dp;
+        float boxW = Math.min(126 * dp, (right - left) * 0.3f);
+        tmp.set(left, y, left + boxW, y + boxH);
+        text.window(c, tmp, GameLook.NORMAL);
+        float in = 7 * text.unit();
+        drawPicture(c, f, left + in, y + in, left + boxW - in, y + boxH - in);
+        float x = left + boxW + 10 * dp;
+        text.setTextSize(16 * dp);
+        text.setColor(f.down() ? RED : TEXT);
+        text.draw(c, f.name, x, y + 14 * dp);
+        text.setTextSize(12 * dp);
+        text.setColor(TEXT_2);
+        text.setTextAlign(Paint.Align.RIGHT);
+        text.draw(c, "Level " + f.level, right, y + 14 * dp);
+        text.setTextAlign(Paint.Align.LEFT);
+        bar(c, x, y + 23 * dp, right - x, 7 * dp, f.hp, f.maxHp);
+        small(c, "HP", f.hp + "/" + f.maxHp, x, right, y + 43 * dp);
+        float half = (right - x - 14 * dp) / 2;
+        float second = x + half + 14 * dp;
+        float line = 15 * dp;
+        float ty = y + 61 * dp;
+        stat(c, "PP", f.pp + "/" + f.maxPp, 0, x, half, ty);
+        stat(c, "Attack", String.valueOf(f.atk), f.atk - f.baseAtk, second, half, ty);
+        stat(c, "Agility", String.valueOf(f.agl), f.agl - f.baseAgl, x, half, ty + line);
+        stat(c, "Defense", String.valueOf(f.def), f.def - f.baseDef, second, half, ty + line);
+        stat(c, "Luck", String.valueOf(f.luck), 0, x, half, ty + 2 * line);
+        stat(c, "Turns a round", String.valueOf(f.turns), 0, second, half, ty + 2 * line);
+        y += boxH + 8 * dp;
+
+        // The elements side by side
+        float gap = 6 * dp;
+        float ew = (right - left - 3 * gap) / 4;
+        int low = Integer.MAX_VALUE;
+        int high = Integer.MIN_VALUE;
+        int highs = 0;
+        for (int v : f.resist) {
+            low = Math.min(low, v);
+            highs = v > high ? 1 : (v == high ? highs + 1 : highs);
+            high = Math.max(high, v);
+        }
+        float eh = 66 * dp;
+        for (int e = 0; e < 4; e++) {
+            float ex = left + e * (ew + gap);
+            tmp.set(ex, y, ex + ew, y + eh);
+            text.window(c, tmp, GameLook.NORMAL);
+            float inside = ex + 8 * text.unit();
+            float to = ex + ew - 8 * text.unit();
+            String name = GameState.ELEMENTS[e];
+            text.setTextSize(13 * dp);
+            text.setColor(ELEMENT_COLORS[e]);
+            text.draw(c, Character.toUpperCase(name.charAt(0)) + name.substring(1), inside, y + 20 * dp);
+            text.setTextSize(11 * dp);
+            text.setColor(TEXT_2);
+            text.draw(c, "Power", inside, y + 37 * dp);
+            text.draw(c, "Resist", inside, y + 53 * dp);
+            text.setTextAlign(Paint.Align.RIGHT);
+            text.draw(c, String.valueOf(f.power[e]), to, y + 37 * dp);
+            // Green = hits hardest, red = hits least
+            text.setColor(low == high ? TEXT : (f.resist[e] == low ? GREEN : (f.resist[e] == high && highs == 1 ? RED : TEXT)));
+            text.draw(c, String.valueOf(f.resist[e]), to, y + 53 * dp);
+            text.setTextAlign(Paint.Align.LEFT);
+        }
+        y += eh + 17 * dp;
+
+        // What's at work on it
+        text.setTextSize(13 * dp);
+        text.setColor(TEXT);
+        text.draw(c, "Effects", left, y);
+        float indent = left + 78 * dp;
+        if (f.effects.isEmpty() || f.down()) {
+            text.setTextSize(12 * dp);
+            text.setColor(TEXT_2);
+            text.draw(c, "None", indent, y);
+            y += 17 * dp;
+        }
+        for (GameState.Effect e : f.effects) {
+            if (f.down()) {
+                break;
+            }
+            String label = e.label;
+            if (label.startsWith("Resistance") && f.resistChange != 0) {
+                label += " by " + Math.abs(f.resistChange);
+            }
+            text.setTextSize(12 * dp);
+            text.setColor(e.good ? GREEN : YELLOW);
+            text.draw(c, label, indent, y);
+            if (e.rounds > 0) {
+                text.setColor(TEXT_2);
+                text.setTextAlign(Paint.Align.RIGHT);
+                boolean death = label.startsWith("Spirit");
+                text.draw(c, (death ? "falls in " : "up to ") + e.rounds + (e.rounds == 1 ? " round" : " rounds")
+                        + (death ? "" : " left"), right, y);
+                text.setTextAlign(Paint.Align.LEFT);
+            }
+            y += 17 * dp;
+        }
+        if (f.hpBack > 0 || f.ppBack > 0) {
+            String back = (f.hpBack > 0 ? f.hpBack + " HP" : "") + (f.hpBack > 0 && f.ppBack > 0 ? " and " : "")
+                    + (f.ppBack > 0 ? f.ppBack + " PP" : "");
+            y = fact(c, "Recovers", back + " each round", left, indent, right, y);
+        }
+        if (f.book != null && !f.book.moves.isEmpty()) {
+            y = fact(c, "Moves", String.join(", ", f.book.moves), left, indent, right, y);
+        }
+        if (!f.carries.isEmpty()) {
+            y = fact(c, "Carries", f.carries, left, indent, right, y);
+        }
+        if (f.book != null) {
+            String gives = f.book.exp + " EXP, " + f.book.coins + " coins";
+            if (f.book.drop != null) {
+                gives += (f.book.alwaysDrops ? ", drops " : ", may drop ") + f.book.drop;
+            }
+            y = fact(c, "Gives", gives, left, indent, right, y);
+        }
+        enemyHeight = y - start;
+        c.restore();
+        float trackH = listBottom - listTop;
+        if (enemyHeight > trackH) {
+            float thumbH = Math.max(24 * dp, trackH * trackH / enemyHeight);
+            float thumbY = listTop + (trackH - thumbH) * Math.min(1, scrollY / (enemyHeight - trackH));
+            text.rect(c, right + 6 * dp, thumbY, right + 9 * dp, thumbY + thumbH, text.highlight());
+        }
+    }
+
+    private void stat(Canvas c, String label, String value, int change, float x, float w, float y) {
+        text.setTextSize(11 * dp);
+        text.setColor(TEXT_2);
+        text.draw(c, label, x, y);
+        text.setTextAlign(Paint.Align.RIGHT);
+        text.setColor(change == 0 ? TEXT : (change > 0 ? RED : GREEN)); // good or bad for the player
+        text.draw(c, value + (change == 0 ? "" : (change > 0 ? " (+" : " (") + change + ")"), x + w, y);
+        text.setTextAlign(Paint.Align.LEFT);
+    }
+
+    /** A heading with text beside it. Returns the y for the next one. */
+    private float fact(Canvas c, String label, String value, float left, float indent, float right, float y) {
+        text.setTextSize(13 * dp);
+        text.setColor(TEXT);
+        text.draw(c, label, left, y);
+        text.setTextSize(12 * dp);
+        text.setColor(TEXT_2);
+        return wrapText(c, value, indent, right, y, 15 * dp) + 17 * dp;
+    }
+
+    private void drawBattleCard(Canvas c, GameState.Fighter f, float x, float y, float w, float h) {
         tmp.set(x, y, x + w, y + h);
         text.window(c, tmp, f.current ? GameLook.CHOSEN : (f.acted || f.down() ? GameLook.DISABLED : GameLook.NORMAL));
         float p = 9 * dp;
@@ -1627,42 +1927,42 @@ final class CompanionView extends View {
         tmp.set(cx - r, cy - r, cx + r, cy + r);
         text.inset(c, tmp);
         text.setTextSize(12 * dp);
-        text.setColor(f.turn > 0 ? (enemy ? RED : YELLOW) : TEXT_3);
+        text.setColor(f.turn > 0 ? YELLOW : TEXT_3);
         text.setTextAlign(Paint.Align.CENTER);
         text.draw(c, f.turn > 0 ? String.valueOf(f.turn) : "–", cx, text.centered(cy));
         text.setTextAlign(Paint.Align.LEFT);
 
         text.setTextSize(14 * dp);
-        text.setColor(f.acted || f.down() ? TEXT_3 : (enemy ? TEXT : nameColor(f)));
-        text.draw(c, f.name, cx + r + 6 * dp, text.centered(cy));
+        text.setColor(f.acted || f.down() ? TEXT_3 : nameColor(f));
+        float nameLeft = cx + r + 6 * dp;
+        fitText(f.name, 14, x + w - p - nameLeft);
+        text.draw(c, f.name, nameLeft, text.centered(cy));
+        float nameRight = nameLeft + text.measureText(f.name);
 
         text.setTextSize(12 * dp);
         text.setTextAlign(Paint.Align.RIGHT);
         text.setColor(TEXT_2);
-        String right = "AGL " + f.agl;
-        if (enemy) {
-            right += "  HP " + f.hp + "/" + f.maxHp;
+        boolean beside = nameRight + 6 * dp + text.measureText("AGL 888") < x + w - p;
+        if (beside) {
+            text.draw(c, "AGL " + f.agl, x + w - p, text.centered(cy));
         }
-        text.draw(c, right, x + w - p, text.centered(cy));
         text.setTextAlign(Paint.Align.LEFT);
 
         float inside = y + h - 6 * text.unit(); // where the frame begins
-        float by = Math.min(cy + r + 5 * dp, inside - (enemy ? 7 : 6) * dp);
-        bar(c, x + p, by, w - 2 * p, (enemy ? 7 : 6) * dp, f.hp, f.maxHp);
+        float by = Math.min(cy + r + 5 * dp, inside - 6 * dp);
+        bar(c, x + p, by, w - 2 * p, 6 * dp, f.hp, f.maxHp);
 
         float chipY = by + 10 * dp;
         float chipX = x + p;
-        if (!enemy && chipY + 10 * dp < inside + 2 * dp) {
+        if (chipY + 10 * dp < inside + 2 * dp) {
             text.setTextSize(11 * dp);
             text.setColor(TEXT_2);
-            text.draw(c, "HP " + f.hp + "/" + f.maxHp + (f.down() ? "  Down" : ""), chipX, chipY + 9 * dp);
-        }
-        if (enemy && chipY + 11 * dp < inside + 2 * dp) {
-            if (f.down()) {
-                chipX = chip(c, "Down", RED, chipX, chipY);
-            }
-            if (f.weakElement >= 0) {
-                chip(c, "Weak to " + GameState.ELEMENTS[f.weakElement], ELEMENT_COLORS[f.weakElement], chipX, chipY);
+            String hp = f.down() ? "Down" : "HP " + f.hp + "/" + f.maxHp;
+            fitText(hp, 11, w - 2 * p);
+            text.draw(c, hp, chipX, chipY + 9 * dp);
+            if (!beside) {
+                text.setTextSize(11 * dp);
+                text.draw(c, "AGL " + f.agl, chipX, chipY + 22 * dp);
             }
         }
     }
@@ -1885,6 +2185,12 @@ final class CompanionView extends View {
             invalidate();
             return;
         }
+        if (b.action == T_ENEMY) {
+            openEnemy = b.arg;
+            scrollY = 0;
+            invalidate();
+            return;
+        }
         if (b.action == T_ITEM) {
             look.toggleHidden(b.arg >>> 16, b.arg & 0xFFFF);
             lookChanged();
@@ -1932,7 +2238,8 @@ final class CompanionView extends View {
 
     private boolean listVisible() {
         return (page == PAGE_CONTROLS && ctlSelected == NO_BUTTON) || page == PAGE_PSYNERGY
-                || page == PAGE_ARRANGE || page == PAGE_GAMES;
+                || page == PAGE_ARRANGE || page == PAGE_GAMES || openEnemy() != null
+                || page == PAGE_MAIN && battleScrolls && state != null && state.inBattle;
     }
 
     private Btn hit(float x, float y) {

@@ -4,6 +4,7 @@ A two-screen Game Boy Advance player for dual-screen Android handhelds such as t
 The game runs on the top screen; the bottom screen shows a live companion panel:
 
 - **Field:** party HP, PP, level and Djinn, plus touch buttons for the Psynergy, Djinn, Items and Status menus, L/R shortcuts, fast forward and quick save/load.
+- **Enemies:** listed top to bottom as they stand left to right, with their pictures (read from the running game). Tap one for its stats, elemental power and resistance, buffs and ailments, moves, items and rewards.
 - **Psynergy:** the Psynergy button lists every party member's field Psynergy with its icon (names and icons read from your ROM); tap one to use it. Customize lets you drag them into your own order, hide some, reorder the heroes, switch to square icon buttons, and put the heroes' portraits or your own pictures behind them.
 - **Battle:** the panel switches here by itself when a battle starts, and back to whatever was open when it ends. It shows every fighter's agility and place in the turn order (predicted from agility while you pick commands, locked in once the round starts), enemy HP and elemental weakness. Enemy info can be switched off.
 - **The game's own look:** the panel uses the menu lettering and window colours of the game you're playing. Both are read from your ROM and the running game on the device; none of it is in this repository. Change the window colour in the game's settings and the panel follows.
