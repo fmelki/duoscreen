@@ -1561,7 +1561,7 @@ final class CompanionView extends View {
         text.window(c, tmp, GameLook.NORMAL);
         float p = 12 * dp;
         float line = Math.max(14 * dp, h / 6.2f);
-        float ty = y + p + line * 0.75f;
+        float ty = y + (h < 84 * dp ? 8 * dp : p) + line * 0.75f;
 
         text.setTextSize(Math.min(16 * dp, line * 0.95f));
         text.setColor(nameColor(f));
@@ -1576,6 +1576,16 @@ final class CompanionView extends View {
         }
         text.setTextAlign(Paint.Align.LEFT);
 
+        if (h < 84 * dp) { // more than four in the party: only room for both side by side
+            float half = (w - 2 * p - 12 * dp) / 2;
+            float right = x + w - p;
+            float at = ty + 7 * dp;
+            bar(c, x + p, at, half, 6 * dp, f.hp, f.maxHp);
+            small(c, "HP", f.hp + "/" + f.maxHp, x + p, x + p + half, at + 17 * dp);
+            bar(c, right - half, at, half, 6 * dp, f.pp, f.maxPp);
+            small(c, "PP", f.pp + "/" + f.maxPp, right - half, right, at + 17 * dp);
+            return;
+        }
         float by = ty + line * 0.45f;
         bar(c, x + p, by, w - 2 * p, 7 * dp, f.hp, f.maxHp);
         small(c, "HP", f.hp + "/" + f.maxHp, x + p, x + w - p, by + 7 * dp + line * 0.75f);
