@@ -5,9 +5,7 @@ import java.util.BitSet;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.Collections;
-import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Set;
 
 /**
  * Reads party, enemy and turn-order data out of the running game's memory.
@@ -19,6 +17,7 @@ final class GameState {
     static final int DISPCNT = 0x04000000;      // screen mode: battles use mode 1, the field modes 0 and 2
     static final int REC = 0x14C;               // record size (party and enemies share a layout)
     static final int PCS = 8;
+    static final int FIGHTING = 4;              // of the party at a time
     static final int ENEMIES = 5;
     static final int QUEUE_ENTRIES = 13;
     static final int QUEUE_STRIDE = 16;
@@ -92,6 +91,7 @@ final class GameState {
         int turn;        // 1-based place in this round, 0 = not acting
         boolean acted;
         boolean current;
+        boolean reserve; // in the party, but not among those fighting
 
         // Only for enemies
         int number;                       // which kind
@@ -130,6 +130,7 @@ final class GameState {
         final byte[] flags = new byte[1];
         final GameProfile game;
         final byte[] battle = new byte[1];
+        final byte[] lineup = new byte[PCS];
         final byte[] pcs = new byte[PCS * REC];
         final byte[] enemies = new byte[ENEMIES * REC];
         final byte[] queue = new byte[QUEUE_ENTRIES * QUEUE_STRIDE];
@@ -145,6 +146,9 @@ final class GameState {
             }
             Emulator.nativeReadMem(FLAGS, flags, flags.length);
             Emulator.nativeReadMem(game.battleFlag != 0 ? game.battleFlag : DISPCNT, battle, battle.length);
+            if (game.lineup != 0) {
+                Emulator.nativeReadMem(game.lineup, lineup, lineup.length);
+            }
             Emulator.nativeReadMem(game.pcBase, pcs, pcs.length);
             Emulator.nativeReadMem(game.enemyBase, enemies, enemies.length);
             Emulator.nativeReadMem(game.queue, queue, queue.length);
@@ -157,7 +161,6 @@ final class GameState {
         boolean wasLocked;
         int[] roundIds = new int[0];
         int[] roundPrios = new int[0];
-        final Set<Integer> battleParty = new LinkedHashSet<>();
         // For games without a known battle flag
         boolean battle;
         int streak;
@@ -172,7 +175,6 @@ final class GameState {
             wasLocked = false;
             roundIds = new int[0];
             roundPrios = new int[0];
-            battleParty.clear();
         }
     }
 
@@ -255,7 +257,13 @@ final class GameState {
             }
             entries.add(new int[] {id, prio});
         }
-        s.locked = !entries.isEmpty();
+        List<Fighter> lineup = lineup(raw, mask, pcs, members);
+        List<Fighter> battlers = new ArrayList<>(lineup.subList(0, Math.min(FIGHTING, lineup.size())));
+        for (int i = battlers.size(); i < lineup.size(); i++) {
+            lineup.get(i).reserve = true;
+        }
+        s.party.addAll(lineup);
+        s.locked = roundSet(entries, battlers);
 
         if (s.locked) {
             int[] prios = new int[entries.size()];
@@ -269,9 +277,6 @@ final class GameState {
                 for (int i = 0; i < prios.length; i++) {
                     int id = entries.get(i)[0];
                     t.roundIds[i] = id == EMPTY_ID ? -1 : id;
-                    if (id < 0x80) {
-                        t.battleParty.add(id);
-                    }
                 }
             }
             boolean currentSet = false;
@@ -288,23 +293,6 @@ final class GameState {
                 }
             }
         }
-
-        // Who is fighting for the party.
-        List<Fighter> battlers = new ArrayList<>();
-        if (!t.battleParty.isEmpty()) {
-            for (int id : t.battleParty) {
-                if (id >= 0 && id < PCS) {
-                    battlers.add(pcs[id]);
-                }
-            }
-        } else {
-            for (Fighter f : members) {
-                if (battlers.size() < 4) {
-                    battlers.add(f);
-                }
-            }
-        }
-        s.party.addAll(battlers);
 
         if (!s.locked) {
             // Predicted order: highest agility first among everyone still standing.
@@ -326,6 +314,42 @@ final class GameState {
         }
         t.wasLocked = s.locked;
         return s;
+    }
+
+    /** The whole party, those who fight first. */
+    private static List<Fighter> lineup(Raw raw, int mask, Fighter[] pcs, List<Fighter> members) {
+        List<Fighter> all = new ArrayList<>();
+        if (raw.game.lineup != 0) {
+            for (byte b : raw.lineup) {
+                int id = b & 0xFF;
+                if (id < PCS && (mask & (1 << id)) != 0 && !all.contains(pcs[id])) {
+                    all.add(pcs[id]);
+                }
+            }
+        }
+        for (Fighter f : members) {
+            if (!all.contains(f)) {
+                all.add(f);
+            }
+        }
+        return all;
+    }
+
+    /** False while moves are still being chosen: the queue then holds only the heroes who have one already. */
+    private static boolean roundSet(List<int[]> queue, List<Fighter> battlers) {
+        BitSet chosen = new BitSet();
+        for (int[] entry : queue) {
+            if (entry[0] >= 0x80) {
+                return true; // an enemy's turn, or one that's over
+            }
+            chosen.set(entry[0]);
+        }
+        for (Fighter f : battlers) {
+            if (!f.down() && !chosen.get(f.id)) {
+                return false;
+            }
+        }
+        return !queue.isEmpty();
     }
 
     private static void readEnemy(Fighter f, Raw raw, int k) {

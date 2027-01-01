@@ -29,6 +29,8 @@ final class GameProfile {
     final int pcBase;      // 8 character records
     final int enemyBase;   // up to 5 enemy records
     final int queue;       // action queue, sorted by priority each round
+    /** The party in its order, one byte each: the first four fight, the others wait. 0 = not known. */
+    int lineup;
     final int battleFlag;  // 1 while a battle is on screen; 0 if this game's flag isn't known
 
     /**
@@ -77,8 +79,10 @@ final class GameProfile {
     /** From the four-letter code in the ROM header: AGS_ is Golden Sun, AGF_ is The Lost Age. */
     static GameProfile forCode(String code) {
         if (code != null && code.startsWith("AGF")) {
-            return new GameProfile(LOST_AGE, 0x02000520, 0x020308C8, 0x02030338, 0x0300130F,
+            GameProfile lostAge = new GameProfile(LOST_AGE, 0x02000520, 0x020308C8, 0x02030338, 0x0300130F,
                     0x030000DC, 0x03007DE4, 679);
+            lostAge.lineup = 0x02000458;
+            return lostAge;
         }
         if (code != null && code.startsWith("AGS")) {
             return new GameProfile(GOLDEN_SUN, 0x02000500, 0x02030878, 0x02030338, 0, 0, 0, -1);

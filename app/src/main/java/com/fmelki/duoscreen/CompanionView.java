@@ -211,6 +211,14 @@ final class CompanionView extends View {
     private final java.util.Map<EnemyArt.Picture, Bitmap> enemyPictures = new java.util.HashMap<>();
     private int openEnemy;               // its id while looking at one closely, otherwise 0
     private boolean battleScrolls;       // more enemies than fit
+    // The party during a battle slides sideways when it's more than the four who fight
+    private final RectF partyArea = new RectF();
+    private float partyX;
+    private float partyMax;              // how far it goes, 0 = all fit
+    private float partySpeed;            // while it glides on after being let go, in pixels per millisecond
+    private long partyTime;
+    private boolean onParty;
+    private boolean partyMoved;
     private float enemyHeight;           // of that page's contents
     private int lifted;                  // the Psynergy being moved, as in A_CAST; 0 = none
     private float liftedWidth;
@@ -244,6 +252,8 @@ final class CompanionView extends View {
         if (battle && !battleShown) {
             // A battle started: bring up the battle view, whatever was open.
             battleShown = true;
+            partyX = 0;
+            partySpeed = 0;
             pageBeforeBattle = page;
             scrollBeforeBattle = scrollY;
             goTo(PAGE_MAIN, 0);
@@ -1605,6 +1615,7 @@ final class CompanionView extends View {
     private void drawBattle(Canvas c, GameState s, float left, float right, float top, float bottom) {
         GameState.Fighter open = openEnemy();
         battleScrolls = false;
+        partyMax = 0;
         if (open != null) {
             drawEnemy(c, s, open, left, right, top, bottom);
             return;
@@ -1622,16 +1633,31 @@ final class CompanionView extends View {
 
         float y = top + 28 * dp;
         float gap = 6 * dp;
-        int cols = Math.max(2, s.party.size()); // one row, to leave room for the enemies
-        float cw = (right - left - (cols - 1) * gap) / cols;
+        // One row, to leave room for the enemies. More than four slide, and the next one peeks in to show it.
+        int cols = Math.max(2, Math.min(4, s.party.size()));
+        boolean slides = s.party.size() > cols;
+        float cw = slides ? (right - left - cols * gap) / (cols + 0.3f) : (right - left - (cols - 1) * gap) / cols;
         float ph = (cols > 2 ? 70 : 58) * dp; // narrow ones have the agility on a line of its own
+        partyMax = slides ? s.party.size() * (cw + gap) - gap - (right - left) : 0;
+        partyArea.set(left, y, right, y + ph);
+        slideParty();
+        c.save();
+        c.clipRect(left - 2 * dp, y - 2 * dp, right + 2 * dp, y + ph + 5 * dp);
         for (int i = 0; i < s.party.size(); i++) {
-            float x = left + (i % cols) * (cw + gap);
-            float yy = y + (i / cols) * (ph + gap);
-            drawBattleCard(c, s.party.get(i), x, yy, cw, ph);
+            float x = left + i * (cw + gap) - partyX;
+            if (x < right && x + cw > left) {
+                drawBattleCard(c, s.party.get(i), x, y, cw, ph);
+            }
         }
-        int prow = (s.party.size() + cols - 1) / cols;
-        y += prow * (ph + gap) + 4 * dp;
+        c.restore();
+        y += ph + gap + 4 * dp;
+        if (slides) {
+            float room = right - left;
+            float thumbW = room * room / (room + partyMax);
+            float thumbX = left + (room - thumbW) * (partyX / partyMax);
+            text.rect(c, thumbX, y - 2 * dp, thumbX + thumbW, y + dp, text.highlight());
+            y += 7 * dp;
+        }
 
         if (!enemyInfo) {
             centerText(c, "Enemy info hidden", (left + right) / 2, Math.min(bottom, y + 30 * dp), 14, TEXT_2);
@@ -1663,6 +1689,65 @@ final class CompanionView extends View {
             float thumbY = y + (space - thumbH) * (scrollY / (content - space));
             text.rect(c, right + 6 * dp, thumbY, right + 9 * dp, thumbY + thumbH, text.highlight());
         }
+    }
+
+    /** Keeps the party's row within its ends, and lets it glide to a stop after a flick. */
+    private void slideParty() {
+        long now = SystemClock.uptimeMillis();
+        if (partySpeed != 0 && !onParty) {
+            float time = Math.min(50, now - partyTime);
+            partyX += partySpeed * time;
+            partySpeed *= (float) Math.exp(-time / 200);
+            if (Math.abs(partySpeed) < 0.03f * dp || partyX <= 0 || partyX >= partyMax) {
+                partySpeed = 0;
+            } else {
+                invalidate();
+            }
+            partyTime = now;
+        }
+        partyX = Math.max(0, Math.min(partyMax, partyX));
+    }
+
+    /** Sliding the party sideways in a battle. True if the touch belongs to that row. */
+    private boolean partyTouch(MotionEvent e) {
+        int action = e.getActionMasked();
+        float x = e.getX();
+        long now = SystemClock.uptimeMillis();
+        if (action == MotionEvent.ACTION_DOWN) {
+            onParty = page == PAGE_MAIN && state != null && state.inBattle && partyMax > 0
+                    && partyArea.contains(x, e.getY());
+            partyMoved = false;
+            if (onParty) {
+                partySpeed = 0;
+                fingerX = x;
+                partyTime = now;
+            }
+            return onParty;
+        }
+        if (!onParty) {
+            return false;
+        }
+        if (action == MotionEvent.ACTION_MOVE) {
+            if (!partyMoved && Math.abs(x - fingerX) < 6 * dp) {
+                return true;
+            }
+            float by = fingerX - x;
+            partyMoved = true;
+            partyX = Math.max(0, Math.min(partyMax, partyX + by));
+            float time = Math.max(1, now - partyTime);
+            partySpeed += (by / time - partySpeed) * Math.min(1, time / 40);
+            fingerX = x;
+            partyTime = now;
+            invalidate();
+        } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            onParty = false;
+            if (action == MotionEvent.ACTION_CANCEL || now - partyTime > 60) {
+                partySpeed = 0; // it was held still before being let go
+            }
+            partyTime = now;
+            invalidate();
+        }
+        return true;
     }
 
     /** An enemy as a button that opens everything about it. */
@@ -1932,7 +2017,8 @@ final class CompanionView extends View {
 
     private void drawBattleCard(Canvas c, GameState.Fighter f, float x, float y, float w, float h) {
         tmp.set(x, y, x + w, y + h);
-        text.window(c, tmp, f.current ? GameLook.CHOSEN : (f.acted || f.down() ? GameLook.DISABLED : GameLook.NORMAL));
+        text.window(c, tmp, f.current ? GameLook.CHOSEN : (f.acted || f.down() || f.reserve ? GameLook.DISABLED : GameLook.NORMAL));
+        String agility = f.reserve ? "Reserve" : "AGL " + f.agl;
         float p = 9 * dp;
         float r = 9 * dp;
         float cx = x + p + r;
@@ -1957,7 +2043,7 @@ final class CompanionView extends View {
         text.setColor(TEXT_2);
         boolean beside = nameRight + 6 * dp + text.measureText("AGL 888") < x + w - p;
         if (beside) {
-            text.draw(c, "AGL " + f.agl, x + w - p, text.centered(cy));
+            text.draw(c, agility, x + w - p, text.centered(cy));
         }
         text.setTextAlign(Paint.Align.LEFT);
 
@@ -1975,7 +2061,7 @@ final class CompanionView extends View {
             text.draw(c, hp, chipX, chipY + 9 * dp);
             if (!beside) {
                 text.setTextSize(11 * dp);
-                text.draw(c, "AGL " + f.agl, chipX, chipY + 22 * dp);
+                text.draw(c, agility, chipX, chipY + 22 * dp);
             }
         }
     }
@@ -2085,7 +2171,7 @@ final class CompanionView extends View {
     public boolean onTouchEvent(MotionEvent e) {
         float x = e.getX();
         float y = e.getY();
-        if (mapTouch(e)) {
+        if (partyTouch(e) || mapTouch(e)) {
             return true;
         }
         switch (e.getActionMasked()) {
